@@ -21,6 +21,8 @@ const GPU_AGENT: &str = "gpu-3080ti";
 const GPU_CLAIM_PATH: &str = "tools/palaestra/remote";
 /// Display-only: heartbeat older than this → `stalled` hint (never auto-fail).
 const PROGRESS_STALE_DEFAULT_SEC: u64 = 45;
+/// Grace window before reaping an untracked running task with no recorded PID.
+const ORPHAN_NO_PID_STALE_SEC: u64 = 60;
 
 static ACTIVE: Mutex<Option<ActiveTask>> = Mutex::new(None);
 
@@ -329,14 +331,18 @@ fn acquire_gpu_lease(root: &Path) -> Result<(String, u64), String> {
     Ok((lease_id, revision))
 }
 
-fn release_gpu_lease(root: &Path, lease_id: &str) {
+fn release_gpu_lease_with_reason(root: &Path, lease_id: &str, reason: &str) {
     let args = json!({
         "agent_id": GPU_AGENT,
         "lease_id": lease_id,
-        "reason": "completed",
+        "reason": reason,
         "format": "json",
     });
     let _ = presence::check_out(root, &args);
+}
+
+fn release_gpu_lease(root: &Path, lease_id: &str) {
+    release_gpu_lease_with_reason(root, lease_id, "completed");
 }
 
 fn tail_log(path: &Path, max_lines: usize) -> String {
@@ -350,84 +356,227 @@ fn tail_log(path: &Path, max_lines: usize) -> String {
     }
 }
 
-fn poll_active(root: &Path) {
-    let mut guard = match ACTIVE.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    let Some(active) = guard.as_mut() else {
-        return;
-    };
-    match active.child.try_wait() {
-        Ok(Some(status)) => {
-            let task_id = active.task_id.clone();
-            let code = status.code().unwrap_or(-1);
-            if let Ok(mut rec) = read_task(root, &task_id) {
-                let job = rec
-                    .get("job")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let lease = rec
-                    .get("lease_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let terminal = if status.success() { "done" } else { "failed" };
-                if let Some(obj) = rec.as_object_mut() {
-                    obj.insert("status".into(), json!(terminal));
-                    obj.insert("exit_code".into(), json!(code));
-                    obj.insert("finished_at".into(), json!(now_secs()));
-                    obj.insert(
-                        "log_tail".into(),
-                        json!(tail_log(&remote_dir(root, &job).join("run.log"), 40)),
-                    );
-                }
-                let _ = fold_progress(root, &mut rec);
-                let _ = write_task(root, &task_id, &rec);
-                mirror_craft_receipt(root, &rec);
-                notify_terminal(root, &rec, terminal);
-                if !lease.is_empty() {
-                    release_gpu_lease(root, &lease);
-                }
-            }
-            *guard = None;
-        }
-        Ok(None) => {
-            // Still running — fold live progress; Courier on phase change only.
-            let task_id = active.task_id.clone();
-            if let Ok(mut rec) = read_task(root, &task_id) {
-                let job = rec
-                    .get("job")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if !job.is_empty() {
-                    if let Some(obj) = rec.as_object_mut() {
-                        obj.insert(
-                            "log_tail".into(),
-                            json!(tail_log(&remote_dir(root, &job).join("run.log"), 40)),
-                        );
-                    }
-                }
-                if let Some(phase) = fold_progress(root, &mut rec) {
-                    let changed = active.last_progress_phase.as_deref() != Some(phase.as_str());
-                    if changed {
-                        // Skip terminal phases here — handled on child exit.
-                        if phase != "done" && phase != "failed" && phase != "cancelled" {
-                            notify_phase_change(root, &rec, &phase);
-                        }
-                        active.last_progress_phase = Some(phase);
-                    }
-                }
-                let _ = write_task(root, &task_id, &rec);
-                mirror_craft_receipt(root, &rec);
-            }
-        }
-        Err(_) => {
-            *guard = None;
-        }
+#[cfg(unix)]
+fn pid_is_alive(pid: u64) -> bool {
+    if pid == 0 || pid > i32::MAX as u64 {
+        return false;
     }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: POSIX kill(pid, 0) checks process existence without delivering a signal.
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        // On Linux, treat defunct zombie ('Z') processes as dead.
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(rest) = stat.rsplit_once(')') {
+                if rest.1.trim_start().starts_with('Z') {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+}
+
+#[cfg(not(unix))]
+fn pid_is_alive(_pid: u64) -> bool {
+    true
+}
+
+/// Copper v2: fail orphaned `running` tasks whose OS PID is dead (`kill(pid, 0)` fails)
+/// or whose untracked record has no PID and a stale heartbeat, and release GPU leases.
+fn reconcile_orphaned_tasks(root: &Path, active_task_id: Option<&str>) -> Vec<String> {
+    let dir = tasks_dir(root);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut reaped = Vec::new();
+    for ent in entries.flatten() {
+        let path = ent.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut rec) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if rec.get("status").and_then(Value::as_str) != Some("running") {
+            continue;
+        }
+        let task_id = rec
+            .get("task_id")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .or_else(|| path.file_stem().and_then(|s| s.to_str()).map(String::from))
+            .unwrap_or_default();
+        if task_id.is_empty() || active_task_id == Some(task_id.as_str()) {
+            continue;
+        }
+
+        let job = rec
+            .get("job")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let reap_reason: Option<&'static str> = match rec.get("pid").and_then(Value::as_u64) {
+            Some(pid) => {
+                if !pid_is_alive(pid) {
+                    Some("dead-pid-reaped")
+                } else {
+                    None
+                }
+            }
+            None => {
+                let stale_hb = (!job.is_empty())
+                    .then(|| read_progress_json(root, &job))
+                    .flatten()
+                    .map(|p| progress_is_stale(&p))
+                    .unwrap_or(false);
+                let started_stale = rec
+                    .get("started_at")
+                    .and_then(Value::as_u64)
+                    .map(|s| now_secs().saturating_sub(s) > ORPHAN_NO_PID_STALE_SEC)
+                    .unwrap_or(false);
+                if stale_hb {
+                    Some("stale-heartbeat-orphan-reaped")
+                } else if started_stale {
+                    Some("stale-orphan-no-pid-reaped")
+                } else {
+                    None
+                }
+            }
+        };
+
+        let Some(reason) = reap_reason else {
+            continue;
+        };
+
+        let lease = rec
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(obj) = rec.as_object_mut() {
+            obj.insert("status".into(), json!("failed"));
+            if obj.get("exit_code").map(Value::is_null).unwrap_or(true) {
+                obj.insert("exit_code".into(), json!(-1));
+            }
+            obj.insert("error".into(), json!(reason));
+            obj.insert("finished_at".into(), json!(now_secs()));
+            if !job.is_empty() {
+                obj.insert(
+                    "log_tail".into(),
+                    json!(tail_log(&remote_dir(root, &job).join("run.log"), 40)),
+                );
+            }
+        }
+        let _ = fold_progress(root, &mut rec);
+        let _ = write_task(root, &task_id, &rec);
+        mirror_craft_receipt(root, &rec);
+        notify_terminal(root, &rec, "failed");
+        if !lease.is_empty() {
+            release_gpu_lease_with_reason(root, &lease, "abandoned");
+        }
+        reaped.push(task_id);
+    }
+    reaped
+}
+
+#[allow(dead_code)]
+fn reap_dead_pid_tasks(root: &Path) {
+    let _ = reconcile_orphaned_tasks(root, None);
+}
+
+fn poll_active(root: &Path) {
+    let active_id: Option<String> = {
+        let mut guard = match ACTIVE.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if let Some(active) = guard.as_mut() {
+            match active.child.try_wait() {
+                Ok(Some(status)) => {
+                    let task_id = active.task_id.clone();
+                    let code = status.code().unwrap_or(-1);
+                    if let Ok(mut rec) = read_task(root, &task_id) {
+                        let job = rec
+                            .get("job")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let lease = rec
+                            .get("lease_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let terminal = if status.success() { "done" } else { "failed" };
+                        if let Some(obj) = rec.as_object_mut() {
+                            obj.insert("status".into(), json!(terminal));
+                            obj.insert("exit_code".into(), json!(code));
+                            obj.insert("finished_at".into(), json!(now_secs()));
+                            obj.insert(
+                                "log_tail".into(),
+                                json!(tail_log(&remote_dir(root, &job).join("run.log"), 40)),
+                            );
+                        }
+                        let _ = fold_progress(root, &mut rec);
+                        let _ = write_task(root, &task_id, &rec);
+                        mirror_craft_receipt(root, &rec);
+                        notify_terminal(root, &rec, terminal);
+                        if !lease.is_empty() {
+                            release_gpu_lease(root, &lease);
+                        }
+                    }
+                    *guard = None;
+                    None
+                }
+                Ok(None) => {
+                    // Still running — fold live progress; Courier on phase change only.
+                    let task_id = active.task_id.clone();
+                    if let Ok(mut rec) = read_task(root, &task_id) {
+                        let job = rec
+                            .get("job")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if !job.is_empty() {
+                            if let Some(obj) = rec.as_object_mut() {
+                                obj.insert(
+                                    "log_tail".into(),
+                                    json!(tail_log(&remote_dir(root, &job).join("run.log"), 40)),
+                                );
+                            }
+                        }
+                        if let Some(phase) = fold_progress(root, &mut rec) {
+                            let changed = active.last_progress_phase.as_deref() != Some(phase.as_str());
+                            if changed {
+                                // Skip terminal phases here — handled on child exit.
+                                if phase != "done" && phase != "failed" && phase != "cancelled" {
+                                    notify_phase_change(root, &rec, &phase);
+                                }
+                                active.last_progress_phase = Some(phase);
+                            }
+                        }
+                        let _ = write_task(root, &task_id, &rec);
+                        mirror_craft_receipt(root, &rec);
+                    }
+                    Some(task_id)
+                }
+                Err(_) => {
+                    *guard = None;
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+    let _ = reconcile_orphaned_tasks(root, active_id.as_deref());
 }
 
 /// Submit a Palaestra remote job (sync wait by default).
@@ -892,6 +1041,26 @@ cp -f "$OUT/progress.json" "$ROOT/.cache/palaestra/jobs/$JOB/progress.json"
     }
 
     #[test]
+    fn reap_dead_pid_fails_orphaned_running_task() {
+        let (_g, root) = isolated("deadpid");
+        let tid = "dead-pid-task";
+        let dead = 2u64.pow(22);
+        let rec = json!({
+            "task_id": tid,
+            "job": "identity-tmlp",
+            "status": "running",
+            "pid": dead,
+            "lease_id": "",
+        });
+        write_task(&root, tid, &rec).unwrap();
+        reap_dead_pid_tasks(&root);
+        let got = read_task(&root, tid).unwrap();
+        assert_eq!(got["status"], "failed");
+        assert_eq!(got["error"], "dead-pid-reaped");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn fold_progress_marks_stale_without_flipping_status() {
         let (_g, root) = isolated("stale");
         let job = "identity-tmlp";
@@ -944,6 +1113,119 @@ cp -f "$OUT/progress.json" "$ROOT/.cache/palaestra/jobs/$JOB/progress.json"
         assert!(!posts.is_empty());
         let body = fs::read_to_string(&posts[0]).unwrap();
         assert!(body.contains("task.fail") || body.contains("\"kind\": \"task.fail\""));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_reaps_dead_pid_and_releases_gpu_lease() {
+        let (_g, root) = isolated("dead-pid-reap");
+        let (lease_id, revision) = acquire_gpu_lease(&root).expect("acquire initial gpu lease");
+        // Acquire a guaranteed-dead PID (outside normal Linux PID range, kill(pid, 0) fails ESRCH).
+        let dead_pid: u64 = 4_194_300;
+        assert!(!pid_is_alive(dead_pid), "expected synthetic dead PID");
+
+        let task_id = "orphan-dead-1";
+        let rec = json!({
+            "task_id": task_id,
+            "job": "identity-tmlp",
+            "lane": "L",
+            "status": "running",
+            "lease_id": lease_id,
+            "lease_revision": revision,
+            "gpu_agent": GPU_AGENT,
+            "transport": "copper",
+            "started_at": now_secs(),
+            "pid": dead_pid,
+            "exit_code": Value::Null,
+        });
+        write_task(&root, task_id, &rec).unwrap();
+
+        // status() calls poll_active() → reconcile_orphaned_tasks() before reading the record.
+        let out = status(&root, &json!({"task_id": task_id})).expect("status after reap");
+        let updated: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(updated["status"], "failed");
+        assert_eq!(updated["error"], "dead-pid-reaped");
+        assert!(updated["finished_at"].as_u64().is_some());
+
+        // GPU lease must have been released so a new check_in succeeds immediately.
+        let (lease2, _) =
+            acquire_gpu_lease(&root).expect("gpu lease should be free after dead-pid reap");
+        release_gpu_lease(&root, &lease2);
+
+        // Terminal task.fail notification must have been posted to Courier.
+        let courier_dir = root.join(".cache/palaestra/courier");
+        let fails: Vec<_> = fs::read_dir(&courier_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("task-fail"))
+            .collect();
+        assert!(!fails.is_empty(), "expected task.fail Courier post");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_keeps_live_pid_and_reaps_stale_no_pid_orphan() {
+        let (_g, root) = isolated("live-vs-stale-orphan");
+        // Live PID (current test process) must NOT be reaped.
+        let live_pid = std::process::id() as u64;
+        assert!(pid_is_alive(live_pid));
+        write_task(
+            &root,
+            "live-task",
+            &json!({
+                "task_id": "live-task",
+                "job": "identity-tmlp",
+                "status": "running",
+                "started_at": now_secs(),
+                "pid": live_pid,
+            }),
+        )
+        .unwrap();
+
+        // Untracked task with pid=null and stale heartbeat MUST be reaped + release lease.
+        let (lease_id, revision) = acquire_gpu_lease(&root).expect("acquire lease");
+        let job = "stale-orphan-job";
+        let out = remote_dir(&root, job);
+        fs::create_dir_all(&out).unwrap();
+        fs::write(
+            out.join("progress.json"),
+            serde_json::to_string_pretty(&json!({
+                "phase": "train",
+                "pct": 10,
+                "job": job,
+                "heartbeat_at": now_secs().saturating_sub(180),
+                "stale_after_sec": 45,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        write_task(
+            &root,
+            "stale-no-pid",
+            &json!({
+                "task_id": "stale-no-pid",
+                "job": job,
+                "status": "running",
+                "lease_id": lease_id,
+                "lease_revision": revision,
+                "started_at": now_secs(),
+                "pid": Value::Null,
+            }),
+        )
+        .unwrap();
+
+        let reaped = reconcile_orphaned_tasks(&root, None);
+        assert_eq!(reaped, vec!["stale-no-pid".to_string()]);
+        assert_eq!(read_task(&root, "live-task").unwrap()["status"], "running");
+        let stale_after = read_task(&root, "stale-no-pid").unwrap();
+        assert_eq!(stale_after["status"], "failed");
+        assert_eq!(stale_after["error"], "stale-heartbeat-orphan-reaped");
+
+        let (lease2, _) =
+            acquire_gpu_lease(&root).expect("gpu lease released after stale-orphan reap");
+        release_gpu_lease(&root, &lease2);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

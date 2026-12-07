@@ -618,6 +618,31 @@ pub struct OcrTaskResult {
     pub nonce: String,
 }
 
+/// True when a receipt/backend label names a real GPU OCR model (not glyph/sidecar/empty).
+/// Wave 4 accepts `lightonocr3`, `paddleocr_vl`, `deepseek_ocr` / legacy `deepseek-ocr`,
+/// and any other non-empty non-fallback name honestly.
+pub fn is_gpu_ocr_backend(backend: &str) -> bool {
+    let base = backend
+        .split('+')
+        .next()
+        .unwrap_or(backend)
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return false;
+    }
+    match base.as_str() {
+        "empty" | "sidecar" | "glyph-ocr" | "none" | "exact-text" | "exact" => false,
+        // Known GPU backends + any future non-empty honest label.
+        "deepseek-ocr" | "deepseek_ocr" | "lightonocr3" | "paddleocr_vl" => true,
+        other => {
+            // Accept unknown non-empty GPU labels (e.g. future OCT_OCR_BACKEND values)
+            // while still rejecting obvious fallback markers.
+            !other.contains("glyph") && !other.contains("sidecar") && !other.contains("exact")
+        }
+    }
+}
+
 /// Fresh nonce for OCT artifacts / Palaestra receipt echo-through.
 pub fn fresh_nonce() -> String {
     let nanos = SystemTime::now()
@@ -828,10 +853,10 @@ pub fn compress_hits(
                 nonce_verified = true;
                 observed_nonce = Some(r.nonce.clone());
                 receipt_backend = Some(format!("{} nonce={}", r.backend, r.nonce));
-                if r.backend != "deepseek-ocr" {
+                if !is_gpu_ocr_backend(&r.backend) {
                     fallback = true;
                     fallback_reason = Some(format!(
-                        "receipt backend={} (not deepseek-ocr)",
+                        "receipt backend={} (not a GPU OCR backend)",
                         r.backend
                     ));
                 }
@@ -871,8 +896,8 @@ pub fn compress_hits(
         }
     }
 
-    // Only count as GPU optical success when receipt says deepseek-ocr and no fallback.
-    let gpu_ok = !fallback && backend == "deepseek-ocr";
+    // GPU optical success: any honest non-empty GPU OCR backend (lightonocr3 / …).
+    let gpu_ok = !fallback && is_gpu_ocr_backend(&backend);
     stats::record_optical_event(stats::OpticalTelemetry {
         used_optical_path: gpu_ok,
         from_mas: false,
@@ -1141,6 +1166,25 @@ mod tests {
             "nonce": "abc-1",
         });
         assert!(assert_ocr_receipt(&empty, "abc-1").unwrap_err().contains("backend"));
+        let lighton = json!({
+            "job": "deepseek-ocr",
+            "backend": "lightonocr3",
+            "nonce": "abc-1",
+        });
+        assert_eq!(assert_ocr_receipt(&lighton, "abc-1").unwrap(), "lightonocr3");
+    }
+
+    #[test]
+    fn gpu_ocr_backend_accepts_wave4_names() {
+        assert!(is_gpu_ocr_backend("lightonocr3"));
+        assert!(is_gpu_ocr_backend("paddleocr_vl"));
+        assert!(is_gpu_ocr_backend("deepseek_ocr"));
+        assert!(is_gpu_ocr_backend("deepseek-ocr"));
+        assert!(!is_gpu_ocr_backend("sidecar"));
+        assert!(!is_gpu_ocr_backend("empty"));
+        assert!(!is_gpu_ocr_backend("glyph-ocr"));
+        // +exact strips to the GPU base; compress_hits also requires !fallback.
+        assert!(is_gpu_ocr_backend("lightonocr3+exact"));
     }
 
     #[test]

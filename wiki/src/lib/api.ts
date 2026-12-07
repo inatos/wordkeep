@@ -863,6 +863,31 @@ export type ElucifiaJobReceipt = {
   gguf_bytes?: number;
   train_mode?: string;
   blocked_reason?: string;
+  wsp_stage?: string;
+  wsp_verdict?: string;
+  wsp_alpha?: number;
+  wsp_slot_pct?: number;
+  wsp_target_delta?: number;
+  wsp_keep_kl?: number;
+};
+
+export type ElucifiaWspStage = {
+  stage_index?: number;
+  stage?: string;
+  claimed_slots?: string[];
+  alpha?: number;
+  artifact_sha256?: string;
+  adapter_dir?: string;
+  parent_sha256?: string;
+};
+
+export type ElucifiaWsp = {
+  job?: string;
+  ledger?: string;
+  active_stage?: number | string | null;
+  n_stages?: number;
+  stages?: ElucifiaWspStage[];
+  receipt?: ElucifiaJobReceipt & Record<string, unknown>;
 };
 
 export type ElucifiaStatus = {
@@ -878,6 +903,8 @@ export type ElucifiaStatus = {
   dpo_pairs?: number;
   memory?: { episodic?: number; semantic?: number; procedural?: number; dreams?: number };
   train_queue?: ElucifiaTrainQueue;
+  wsp?: ElucifiaWsp;
+  lora_runtime_endpoint?: string;
   rlsf?: {
     triples?: number;
     dpo?: number;
@@ -977,4 +1004,12 @@ export function fetchElucifiaJobs() {
 
 export function postElucifia<T>(route: string, body: Record<string, unknown>) {
   return postJson<T>(`${API_BASE}/elucifia/${route}`, body);
+}
+
+export function fetchElucifiaWsp() {
+  return getJson<ElucifiaWsp>(`${API_BASE}/elucifia/wsp`);
+}
+
+export function postElucifiaWsp<T = ElucifiaWsp>(body: Record<string, unknown>) {
+  return postJson<T>(`${API_BASE}/elucifia/wsp`, body);
 }

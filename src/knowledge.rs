@@ -726,6 +726,26 @@ fn retrieve_with_embedder(
         scored
     };
 
+    // Opt-in Qwen3-Reranker-0.6B ChatML judge (top-20). Distinct from SemIf;
+    // default remains Model2Vec/BM25 RRF. Falls back to stage-1 order when
+    // Ollama/local weights are unavailable.
+    let scored = if crate::qwen3_rerank::want_reranker(root, args) {
+        let candidates: Vec<(String, String)> = chunks
+            .iter()
+            .map(|c| (c.heading.clone(), c.body.clone()))
+            .collect();
+        let outcome = crate::qwen3_rerank::rerank_top20(&query, &candidates, scored, None);
+        if outcome.fallback {
+            eprintln!(
+                "[wordkeep] qwen3_rerank unavailable, keeping stage-1 RRF (head_n={})",
+                outcome.head_n
+            );
+        }
+        outcome.scored
+    } else {
+        scored
+    };
+
     let hits: Vec<ScoredHit> = scored
         .into_iter()
         .map(|(score, idx)| {
@@ -764,6 +784,7 @@ fn search_with_embedder(
         "include_defects",
         "semantic",
         "semif",
+        "reranker",
         "optical",
         "optical_max_ratio",
         "optical_mode",

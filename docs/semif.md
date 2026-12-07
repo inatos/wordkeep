@@ -32,6 +32,7 @@ run/test/decide/stats use a resident `ereshkigal serve --stdio` child.
     "temperature": 1.0,
     "gguf": ".wordkeep/models/Qwen3-0.6B-Q8_0.gguf",
     "gguf_verify": ".wordkeep/models/Qwen3.5-4B-Q4_K_M.gguf",
+    "mmproj": ".wordkeep/models/mmproj-F16.gguf",
     "cascade": { "routing": "conformal", "qhat": 0.1 },
     "n_gpu_layers": 99,
     "tokenizer_source": "Qwen/Qwen3-0.6B",
@@ -40,6 +41,18 @@ run/test/decide/stats use a resident `ereshkigal serve --stdio` child.
   }
 }
 ```
+
+**Model ladder (Wave 3):**
+
+| Role | Pin | Notes |
+| --- | --- | --- |
+| Draft / LoRA | `Qwen3-0.6B-Q8_0` + `qwen3-0.6b-lora-dev` | Keep for adapters / CI smoke; tokenizer `Qwen/Qwen3-0.6B`. |
+| Draft / visual (bakeoff) | `Qwen3.5-0.8B` `Q8_0` or `UD-Q4_K_XL` | Prefer Q8_0 at sub-1B; HF `unsloth/Qwen3.5-0.8B-GGUF`. |
+| Verify / pin | `Qwen3.5-4B-Q4_K_M` (BA≈0.8556) | Bakeoff peers: `UD-Q4_K_XL`, bartowski Q4_K_M. |
+| Vision projector | `mmproj-F16.gguf` | From the **matching** unsloth repo (0.8B ≠ 4B projector). |
+
+- **`semif.mmproj` / `ERESHKIGAL_MMPROJ`:** optional path to `mmproj-F16.gguf`. With Wordkeep `--features visual_logits` (pulls `ereshkigal-core/vision` → `llama-cpp-2/mtmd`) and a family-matched draft GGUF, `semantic_decide` `visual_evidence` scores PNG letter logits via mtmd. Missing / unreadable mmproj **abstains** to the text SoT (hybrid OCR draft or exact scorer) — never invents vision scores.
+- CLI: `ereshkigal serve --mmproj <path>` (also reads `ERESHKIGAL_MMPROJ`). Requires the `vision` feature on the ereshkigal binary. Candidate table: `tools/ereshkigal/manifests/default.json` (`bakeoff_candidates` + `mmproj`).
 
 - Default / config `backend: auto` resolves **healthy Copper → healthy Aeron →
   ereshkigal GGUF → heuristic**. Explicit `WORDKEEP_SEMIF_BACKEND` /
@@ -99,8 +112,8 @@ run/test/decide/stats use a resident `ereshkigal serve --stdio` child.
   `BackendAlreadyInitialized`).
 - `n_gpu_layers` is attempted then CPU (`0`) if Vulkan/GPU init fails.
 - Paths are gitignored; override with `ERESHKIGAL_GGUF` / `ERESHKIGAL_GGUF_VERIFY`
-  / `ERESHKIGAL_ADAPTER` / `ERESHKIGAL_ADAPTER_SCALE` / `ERESHKIGAL_N_GPU_LAYERS`
-  / `ERESHKIGAL_N_SEQ_MAX` / `ERESHKIGAL_MAX_PROMPT_TOKENS`
+  / `ERESHKIGAL_ADAPTER` / `ERESHKIGAL_ADAPTER_SCALE` / `ERESHKIGAL_MMPROJ`
+  / `ERESHKIGAL_N_GPU_LAYERS` / `ERESHKIGAL_N_SEQ_MAX` / `ERESHKIGAL_MAX_PROMPT_TOKENS`
   / `WORDKEEP_SEMIF_BACKEND` (or `ERESHKIGAL_BACKEND`).
 
 ## Decree binary resolve
@@ -187,6 +200,9 @@ Launchers (`mcp.sh`, `wiki.sh`, `tools/dev/rebuild_wordkeep.sh`) build
 `scripts/vendor_vulkan_headers.sh`) then sibling / distro headers, and wipes a
 CPU `llama-cpp-sys-2` build dir first. Pin GGUF under `.wordkeep/models/`
 (gitignored); a symlink to a local Ereshkigal `models/Qwen3-0.6B-Q8_0.gguf` is enough.
+For visual_logits, also stage the matching `mmproj-F16.gguf` (and ideally a
+Qwen3.5-0.8B draft GGUF) — leave `semif.mmproj` unset while draft stays 0.6B.
 
 CI with `--features ereshkigal` may cache the 0.6B Q8 smoke GGUF. Do not put 4B
-Qwen3.5 in a 1e-6 probability gate.
+Qwen3.5 in a 1e-6 probability gate. Live mmproj / authored144 BA re-check is
+**gated** until those weights are on disk.

@@ -104,6 +104,22 @@ mod tests {
         let (code, value) = handle(&root, "GET", "/status", "");
         assert_eq!(code, 200);
         assert_eq!(value["name"], "Seraphina Elucifia");
+        assert!(value.get("wsp").is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wsp_route_reports_empty_stack() {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("elucifia-wiki-wsp-{n}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let (code, value) = handle(&root, "GET", "/wsp", "");
+        assert_eq!(code, 200);
+        assert_eq!(value["n_stages"], 0);
+        assert_eq!(value["job"], "elucifia-wsp-stage");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

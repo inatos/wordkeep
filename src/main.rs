@@ -112,6 +112,7 @@ mod mcp;
 mod module_map;
 mod optical;
 mod outline;
+mod qwen3_rerank;
 mod profile_upsert;
 mod progress;
 mod repo_map;
@@ -879,6 +880,8 @@ fn main() {
                                   "description": "Include dense vector leg in 3-way RRF alongside SQLite FTS5 + BM25 (uses potion-retrieval-32M under --features semantic-m2v, or legacy fastembed under --features embeddings). Default true. Without compiled embeddings, explicit semantic:true soft-falls back to SemIf heuristic rerank." },
                     "semif": { "type": "boolean",
                                "description": "Rerank BM25 head with SemIf heuristic scorer (semantic_decide). Default false. Distinct from embedding semantic." },
+                    "reranker": { "type": "boolean",
+                                  "description": "Opt-in Qwen3-Reranker-0.6B ChatML judge over the top-20 RRF head (also QWEN3_RERANKER=1 / qwen3_reranker.enabled). Falls back to stage-1 RRF when unavailable. Default false — Model2Vec/BM25 stays default." },
                     "optical": { "type": "boolean",
                                  "description": "Opt-in Optical Compression Tier (OCT): render hit pages to PNG + OCR-decode skim (≤10×) with exact fallback. Default false until eval gate." },
                     "optical_max_ratio": { "type": "number",

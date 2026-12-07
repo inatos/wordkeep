@@ -19,6 +19,7 @@
     fetchElucifiaStatus,
     fetchElucifiaThreads,
     postElucifia,
+    postElucifiaWsp,
     type ElucifiaJob,
     type ElucifiaPeer,
     type ElucifiaPeerEvent,
@@ -27,6 +28,7 @@
     type ElucifiaThread,
     type ElucifiaTrainQueue,
     type ElucifiaTurn,
+    type ElucifiaWsp,
   } from './api';
   import type { SparkPoint } from './charts/utils';
 
@@ -80,6 +82,7 @@
   let turns = $state<ElucifiaTurn[]>([]);
   let jobs = $state<ElucifiaJob[]>([]);
   let trainQueue = $state<ElucifiaTrainQueue>({});
+  let wsp = $state<ElucifiaWsp>({});
   let busy = $state('');
   let view = $state<View>('chats');
   let railOpen = $state(true);
@@ -291,8 +294,35 @@
     voiceLane = status.voice_lane || voiceLane;
     loraPairs = status.lora_pairs || 0;
     if (status.train_queue) trainQueue = status.train_queue;
+    if (status.wsp) wsp = status.wsp;
     const layers = status.memory;
     if (layers?.procedural != null) proceduralCount = layers.procedural;
+  }
+
+  async function rollbackWsp() {
+    busy = 'wsp-rollback';
+    try {
+      const result = await postElucifiaWsp<{ ok?: boolean; error?: string; active_stage?: number; n_stages?: number }>({
+        action: 'rollback',
+      });
+      if (result.error) {
+        showReceipt([{ lane: 'wsp', ok: false, detail: result.error }]);
+      } else {
+        showReceipt([
+          {
+            lane: 'wsp',
+            ok: true,
+            detail: `rolled back to stage ${result.active_stage ?? '—'} (${result.n_stages ?? 0} kept)`,
+          },
+        ]);
+        const status = await fetchElucifiaStatus();
+        applyStatus(status);
+      }
+    } catch (err) {
+      showReceipt([{ lane: 'wsp', ok: false, detail: err instanceof Error ? err.message : String(err) }]);
+    } finally {
+      busy = '';
+    }
   }
 
   function applyPeer(data: ElucifiaPeer) {
@@ -1273,6 +1303,7 @@
       {voice}
       {jobs}
       {trainQueue}
+      {wsp}
       {peerLines}
       {peerUp}
       chatLane={lane}
@@ -1297,6 +1328,7 @@
       ondistill={(event) => distill(event)}
       ondream={dream}
       onping={() => void pingPeer()}
+      onwsprollback={() => void rollbackWsp()}
       onrestart={() => void restartPeer()}
     />
   {/if}

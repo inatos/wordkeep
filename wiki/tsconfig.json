@@ -9,7 +9,11 @@
     "checkJs": true,
     "isolatedModules": true,
     "moduleDetection": "force",
-    "strict": true
+    "strict": true,
+    "paths": {
+      "@betwixt/atheneum-ui": ["../../../packages/atheneum-ui/src/index.ts"],
+      "@betwixt/atheneum-ui/*": ["../../../packages/atheneum-ui/src/*"]
+    }
   },
   "include": ["src/**/*.ts", "src/**/*.svelte"]
 }

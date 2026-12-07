@@ -38,6 +38,7 @@ mod mcp;
 mod module_map;
 pub mod optical;
 mod outline;
+mod qwen3_rerank;
 mod profile_upsert;
 mod progress;
 pub mod repo_map;

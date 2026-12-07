@@ -1,10 +1,14 @@
 //! Hybrid vision-native SemIf draft + gated true-logit scaffold.
 //!
-//! v1 ships a hybrid path: typed visual evidence (PNG paths + hashes) drafts
-//! option logits from OCR-decoded page text blended with exact state, then
-//! abstains when evidence is clipped / missing / hash-mismatched. True
-//! image-token logits stay behind the `visual_logits` feature (no multimodal
-//! weights in this crate yet).
+//! Default path: typed visual evidence (PNG paths + hashes) drafts option
+//! logits from OCR-decoded page text blended with exact state, then abstains
+//! when evidence is clipped / missing / hash-mismatched.
+//!
+//! With `--features visual_logits,ereshkigal` and `semif.mmproj` /
+//! `ERESHKIGAL_MMPROJ` pointing at a matching `mmproj-F16.gguf` (pair with the
+//! draft Qwen3.5 GGUF family — 0.8B ≠ 4B projector), `score_hybrid` prefers
+//! real mtmd image-token letter logits via `ereshkigal-core::vision`. Missing
+//! mmproj / GGUF / load failure abstains cleanly to the text scorer.
 
 use crate::optical;
 use crate::semif::{DecisionRequest, OptionSpec, ScoreBundle, Scorer};
@@ -304,22 +308,28 @@ pub fn score_hybrid(
     #[cfg(all(feature = "visual_logits", feature = "ereshkigal"))]
     if crate::config::semif_mmproj_path(root).is_some() {
         let engine = EreshkigalVisualEngine::new(root);
-        if let Ok(bundle) = engine.score_image_options_with_state(
+        match engine.score_image_options_with_state(
             &ev.png_paths,
             &req.state,
             &req.question,
             &req.options,
         ) {
-            let mut probs = crate::semif::softmax_labeled(&bundle.raw);
-            probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let top = probs.first().map(|(_, p)| *p).unwrap_or(0.0);
-            let second = probs.get(1).map(|(_, p)| *p).unwrap_or(0.0);
-            if top - second >= 0.15 && top >= 0.35 {
-                return Ok((bundle, false, None));
+            Ok(bundle) => {
+                let mut probs = crate::semif::softmax_labeled(&bundle.raw);
+                probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                let top = probs.first().map(|(_, p)| *p).unwrap_or(0.0);
+                let second = probs.get(1).map(|(_, p)| *p).unwrap_or(0.0);
+                if top - second >= 0.15 && top >= 0.35 {
+                    return Ok((bundle, false, None));
+                }
+                let mut exact = text_scorer.score_detailed(req)?;
+                exact.cascade_source = Some("visual-mtmd→exact".into());
+                return Ok((exact, true, Some("low_visual_margin".into())));
             }
-            let mut exact = text_scorer.score_detailed(req)?;
-            exact.cascade_source = Some("visual-mtmd→exact".into());
-            return Ok((exact, true, Some("low_visual_margin".into())));
+            Err(e) => {
+                // Missing mmproj/GGUF / mtmd load failure → hybrid OCR draft (then exact).
+                let _ = e;
+            }
         }
     }
 
@@ -487,7 +497,7 @@ impl EreshkigalVisualEngine {
         let cached = slot.as_mut().expect("visual runtime populated");
         let logits = ereshkigal_core::vision::score_visual_logits_with_ctx(
             &mut cached.engine,
-            &cached.vctx,
+            &mut cached.vctx,
             &path_refs,
             &row,
         )

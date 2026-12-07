@@ -1293,7 +1293,7 @@ fn append_mas_optical(
     // Exact SoT reminder — never treat OCR as authoritative.
     out.push_str("mas_sot: session JSON + spill note_ref Markdown remain Source of Truth\n");
     stats::record_optical_event(stats::OpticalTelemetry {
-        used_optical_path: !clipped && backend == "deepseek-ocr",
+        used_optical_path: !clipped && crate::optical::is_gpu_ocr_backend(&backend),
         from_mas: true,
         ratio: total_ratio,
         precision: avg_precision,

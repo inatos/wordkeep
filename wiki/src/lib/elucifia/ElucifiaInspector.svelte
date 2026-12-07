@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { ElucifiaJob, ElucifiaTrainQueue, ElucifiaTurn } from '../api';
+  import type { ElucifiaJob, ElucifiaTrainQueue, ElucifiaTurn, ElucifiaWsp } from '../api';
   import BarChart from '../charts/BarChart.svelte';
   import DonutChart from '../charts/DonutChart.svelte';
   import Sparkline from '../charts/Sparkline.svelte';
@@ -27,6 +27,7 @@
     voice,
     jobs,
     trainQueue,
+    wsp,
     peerLines,
     peerUp,
     chatLane,
@@ -52,6 +53,7 @@
     ondream,
     onping,
     onrestart,
+    onwsprollback,
   }: {
     open: boolean;
     room: string;
@@ -79,6 +81,7 @@
     voice: string;
     jobs: ElucifiaJob[];
     trainQueue: ElucifiaTrainQueue;
+    wsp: ElucifiaWsp;
     peerLines: string[];
     peerUp: boolean;
     chatLane: string;
@@ -104,6 +107,7 @@
     ondream: (event: MouseEvent) => void;
     onping: () => void;
     onrestart: () => void;
+    onwsprollback: () => void;
   } = $props();
 
   let sparkMode = $state<'gpu' | 'perf'>('gpu');
@@ -227,9 +231,13 @@
     return `${mib.toFixed(0)} MiB`;
   }
 
-  const peftJobs = $derived(jobs.filter((j) => j.receipt || j.name === 'elucifia-lora-train'));
+  const peftJobs = $derived(
+    jobs.filter((j) => j.receipt || j.name === 'elucifia-lora-train' || j.name === 'elucifia-wsp-stage'),
+  );
   const queuePending = $derived(trainQueue?.pending ?? 0);
   const queuePendingEntries = $derived(trainQueue?.entries_pending ?? []);
+  const wspStages = $derived(wsp?.stages ?? []);
+  const wspCanRollback = $derived((wsp?.n_stages ?? 0) >= 2);
 </script>
 
 <div class="rail" class:shut={!open} data-testid="elucifia-peer">
@@ -396,6 +404,50 @@
       {/if}
     </CollapsibleSection>
 
+    <CollapsibleSection id="elucifia-wsp" titleAttr="Weight-Space Programming stage stack. Rollback keeps receipts and points the active ledger at the prior stage.">
+      {#snippet heading()}
+        <Icon name="layers" size="0.85rem" /> WSP stages
+      {/snippet}
+      <p class="lede" title="Ledger under .cache/palaestra/jobs/elucifia-wsp-stage. task_* remains SoT after drain.">
+        stages {wsp?.n_stages ?? 0} · active {wsp?.active_stage ?? '—'} · job {wsp?.job || 'elucifia-wsp-stage'}
+      </p>
+      {#if wsp?.receipt}
+        <p class="meta" title="Latest elucifia-wsp-stage receipt verdict.">
+          receipt {(wsp.receipt as { wsp_verdict?: string; wsp_stage?: string }).wsp_verdict
+            || (wsp.receipt as { verdict?: string }).verdict
+            || '—'}
+          {#if (wsp.receipt as { wsp_stage?: string; stage?: string }).wsp_stage || (wsp.receipt as { stage?: string }).stage}
+            · {(wsp.receipt as { wsp_stage?: string; stage?: string }).wsp_stage
+              || (wsp.receipt as { stage?: string }).stage}
+          {/if}
+        </p>
+      {/if}
+      {#if wspStages.length}
+        <ul class="jobs" title="Promoted WSP stages in ledger order.">
+          {#each wspStages as stage}
+            <li>
+              <Icon name="pulse" size="0.8rem" />
+              <span>{stage.stage || 'stage'} #{stage.stage_index ?? '?'}</span>
+              <em>α {stage.alpha ?? '—'}</em>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <p class="meta">No promoted WSP stages yet — dry-run `elucifia wsp stage` or drain the train queue.</p>
+      {/if}
+      <div class="feed-head">
+        <span class="lede" title="Rollback restores the prior promoted ledger pointer without deleting receipts.">Ledger</span>
+        <button
+          type="button"
+          disabled={!wspCanRollback || busy === 'wsp-rollback'}
+          title={wspCanRollback ? 'Roll active ledger back one stage. Receipts stay on disk.' : 'Need at least two promoted stages to roll back.'}
+          onclick={onwsprollback}
+        >
+          <Icon name="clock" size="0.75rem" /> Rollback
+        </button>
+      </div>
+    </CollapsibleSection>
+
     <CollapsibleSection id="elucifia-jobs" titleAttr="Palaestra job states, PEFT receipts, and the latest peer log lines.">
       {#snippet heading()}
         <Icon name="layers" size="0.85rem" /> Jobs & feed
@@ -437,6 +489,9 @@
                   <div><dt>GGUF fresh</dt><dd class:ok={job.receipt.gguf_fresh === true} class:bad={job.receipt.gguf_fresh === false}>{flag(job.receipt.gguf_fresh)}</dd></div>
                   <div><dt>Q4</dt><dd class:ok={job.receipt.quantized === true} class:bad={job.receipt.quantized === false}>{flag(job.receipt.quantized)} <span class="dim">{fmtBytes(job.receipt.gguf_bytes)}</span></dd></div>
                   <div><dt>ollama</dt><dd class:ok={job.receipt.ollama_created === true} class:bad={job.receipt.ollama_created === false}>{flag(job.receipt.ollama_created)}</dd></div>
+                  {#if job.receipt.wsp_stage || job.receipt.wsp_verdict}
+                    <div><dt>WSP</dt><dd>{job.receipt.wsp_stage || '—'} · {job.receipt.wsp_verdict || '—'}{#if job.receipt.wsp_alpha != null} <span class="dim">α {job.receipt.wsp_alpha}</span>{/if}</dd></div>
+                  {/if}
                 </dl>
                 {#if job.receipt.blocked_reason}
                   <p class="meta bad">{job.receipt.blocked_reason}</p>
