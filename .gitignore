@@ -9,5 +9,6 @@
 /wiki/node_modules
 
 # Local soak / attach scratch — never commit.
+/.cache/
 /.cache-live-test/
 /.cache-live-test2/
