@@ -22,6 +22,7 @@
     onfork,
     onchip,
     onmodels,
+    onmodel,
     onspeak,
     onsend,
     onkey,
@@ -44,6 +45,7 @@
     onfork: () => void;
     onchip: (chip: string) => void;
     onmodels: () => void;
+    onmodel?: (model: string) => void;
     onspeak: () => void;
     onsend: () => void;
     onkey: (event: KeyboardEvent) => void;
@@ -70,7 +72,7 @@
       <button type="button" class="pill" title={chipHelp[chip] || chip} onclick={() => onchip(chip)}>{chip}</button>
     {/each}
     <span class="grow"></span>
-    <ElucifiaSelect bind:value={model} options={models} up ariaLabel="Model" title="Model for the next send." />
+    <ElucifiaSelect bind:value={model} options={models} up ariaLabel="Model" title="Model for the next send." onchange={(next) => onmodel?.(next)} />
     <button type="button" class="icon-btn" title="Open the full model list." aria-label="Open the full model list" onclick={onmodels}><Icon name="plus" size="0.9rem" /></button>
   </div>
   <MarkdownBar bind:value={draft} bind:preview textarea={box} />
@@ -97,7 +99,7 @@
 </form>
 
 <style>
-  .dock { position: relative; z-index: 3; box-sizing: border-box; flex: 0 0 auto; width: min(880px, calc(100% - 1rem)); margin: -1.15rem auto 0.15rem; display: flex; flex-direction: column; gap: 0.35rem; padding: 0.35rem 0.7rem 0.7rem; border-radius: 1.1rem; overflow: hidden; background: rgba(22, 15, 29, 0.77); backdrop-filter: blur(14px); border: 1px solid rgba(255, 140, 66, 0.35); box-shadow: 0 18px 40px rgba(0, 0, 0, 0.28); color: #f4ecf6; }
+  .dock { position: relative; z-index: 3; box-sizing: border-box; flex: 0 0 auto; width: min(880px, calc(100% - 1rem)); margin: -1.15rem auto 0.15rem; display: flex; flex-direction: column; gap: 0.35rem; padding: 0.35rem 0.7rem 0.7rem; border-radius: 1.1rem; overflow: visible; background: rgba(22, 15, 29, 0.77); backdrop-filter: blur(14px); border: 1px solid rgba(255, 140, 66, 0.35); box-shadow: 0 18px 40px rgba(0, 0, 0, 0.28); color: #f4ecf6; }
   .dock select, .dock textarea { color-scheme: dark; background: rgba(13, 9, 18, 0.4); color: #f4ecf6; }
   .resize { height: 0.45rem; cursor: ns-resize; border-radius: 99px; background: rgba(255, 140, 66, 0.45); }
   .toolbar, .sendrow { display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center; }

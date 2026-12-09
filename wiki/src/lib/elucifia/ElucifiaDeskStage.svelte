@@ -35,6 +35,7 @@
     vault = '',
     onclear,
     onsave,
+    onmodel,
   }: {
     mode: 'logs' | 'config';
     rows: WorkRow[];
@@ -50,6 +51,7 @@
     vault?: string;
     onclear: () => void;
     onsave: () => void;
+    onmodel?: (model: string) => void;
   } = $props();
 
   const voices = [
@@ -140,7 +142,7 @@
           <h3>Models & Voice</h3>
           <button type="button" class="save" onclick={onsave}>Save settings</button>
         </header>
-        <ElucifiaSelect bind:value={model} options={models} label="Default model" ariaLabel="Default model" startOpen={typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('combo') === '1'} />
+        <ElucifiaSelect bind:value={model} options={models} label="Default model" ariaLabel="Default model" startOpen={typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('combo') === '1'} onchange={(next) => onmodel?.(next)} />
         <ElucifiaSelect bind:value={voice} options={voices.map((item) => ({ value: item.id, label: item.label }))} label="Voice engine" ariaLabel="Voice engine" />
       </article>
       <article class="glass">
@@ -173,6 +175,7 @@
   .switch { display: flex; align-items: center; gap: 0.4rem; }
   .deck { display: grid; grid-template-columns: 1fr 1fr; gap: 0.8rem; }
   .glass { display: grid; gap: 0.55rem; padding: 0.85rem; background: rgba(22, 15, 29, 0.88); border: 1px solid rgba(201, 111, 208, 0.35); border-radius: 1rem; backdrop-filter: blur(14px); }
+  .glass:focus-within { position: relative; z-index: 10; }
   .glass header { display: flex; justify-content: space-between; align-items: center; }
   .save { width: fit-content; }
   h3 { margin: 0; font-family: "Cormorant Garamond", Georgia, serif; font-weight: 500; color: #fff4e8; }

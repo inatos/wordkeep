@@ -312,7 +312,7 @@
           {#if node.kind === 'prompt' || node.kind === 'vault' || node.kind === 'akasha' || node.kind === 'promote'}
             <input value={node.params.text || ''} placeholder={paletteFor(node.kind).hint} oninput={(event) => patchParam(node.id, 'text', (event.currentTarget as HTMLInputElement).value)} />
           {:else if node.kind === 'decree'}
-            <ElucifiaSelect value={node.params.model || models[0] || 'gemma4:12b'} options={models} ariaLabel="Model" onchange={(value) => patchParam(node.id, 'model', value)} />
+            <ElucifiaSelect value={node.params.model || models[0] || 'elucifia-gemma4:12b'} options={models} ariaLabel="Model" onchange={(value) => patchParam(node.id, 'model', value)} />
           {:else if node.kind === 'arte'}
             <ElucifiaSelect value={node.params.text || 'effect.spark'} options={['effect.spark', 'sound.chime', 'film.grade', 'light.wash']} ariaLabel="Arte op" onchange={(value) => patchParam(node.id, 'text', value)} />
           {:else}

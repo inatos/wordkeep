@@ -16,6 +16,7 @@
     elucifiaPeerEventsUrl,
     fetchElucifiaJobs,
     fetchElucifiaPeer,
+    fetchElucifiaModels,
     fetchElucifiaStatus,
     fetchElucifiaThreads,
     postElucifia,
@@ -36,7 +37,12 @@
   type View = 'chats' | 'canvas' | 'dreams' | 'journal' | 'personas' | 'logs' | 'config';
   type CanvasTab = 'graph' | 'gen2d' | 'gal2d' | 'gen3d' | 'gal3d';
   const MOODS: Mood[] = ['Attentive', 'Excited', 'Skeptical', 'Tender', 'Playful'];
-  const MODELS = ['elucifia-gemma4:12b', 'gemma4:12b', 'gemma4:e4b', 'gemma4:26b', 'gemma3:12b'];
+  /** Fallback menu when /api/elucifia/models has not hydrated yet (never list uninstalled tags). */
+  const FALLBACK_MODELS = ['elucifia-gemma4:12b'];
+  const MODEL_STORAGE_KEY = 'elucifia.selected_model';
+  let models = $state<string[]>([...FALLBACK_MODELS]);
+  /** Once true, status polls must not clobber the user's selected model. */
+  let modelSeeded = $state(false);
   const JOBS = ['image-scout', 'image-refine', 'video-previx', 'hunyuan-img2mesh', 'lora-train-anima', 'elucifia-lora-train'];
   const VIEWS: { id: View; label: string; glyph: string; letter: string }[] = [
     { id: 'chats', label: 'Chats', glyph: '✉', letter: 'C' },
@@ -65,6 +71,18 @@
 
   let mood = $state<Mood>('Attentive');
   let model = $state('elucifia-gemma4:12b');
+  // Persist picker changes from bind:value={model} (select / keyboard) without
+  // letting status polls rewrite the selection after the first seed.
+  $effect(() => {
+    if (!modelSeeded) return;
+    const tag = model.trim();
+    if (!tag || typeof localStorage === 'undefined') return;
+    try {
+      localStorage.setItem(MODEL_STORAGE_KEY, tag);
+    } catch {
+      /* ignore quota / private mode */
+    }
+  });
   let peerUp = $state(false);
   let voice = $state('hexgrad/Kokoro-82M');
   let voiceLane = $state('');
@@ -206,7 +224,7 @@
     }),
   );
   const paletteHits = $derived(
-    [...VIEWS.map((v) => v.label), ...MODELS, ...PRESETS.map((p) => p.name)].filter((item) =>
+    [...VIEWS.map((v) => v.label), ...models, ...PRESETS.map((p) => p.name)].filter((item) =>
       item.toLowerCase().includes(paletteQuery.toLowerCase()),
     ),
   );
@@ -285,9 +303,59 @@
     return [...series, { ts, value, label }].slice(-24);
   }
 
-  function applyStatus(status: ElucifiaStatus) {
+  function mergeModelLists(...lists: (string[] | undefined)[]) {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const raw of list) {
+        if (typeof raw !== 'string') continue;
+        const tag = raw.trim();
+        if (!tag || seen.has(tag)) continue;
+        seen.add(tag);
+        out.push(tag);
+      }
+    }
+    return out.length > 0 ? out : [...FALLBACK_MODELS];
+  }
+
+  function setSelectedModel(next: string, { persist = true }: { persist?: boolean } = {}) {
+    const tag = next.trim();
+    if (!tag) return;
+    model = tag;
+    modelSeeded = true;
+    if (persist && typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(MODEL_STORAGE_KEY, tag);
+      } catch {
+        /* ignore quota / private mode */
+      }
+    }
+  }
+
+  function applyStatus(status: ElucifiaStatus, { seedModel = false }: { seedModel?: boolean } = {}) {
     if (status.mood && MOODS.includes(status.mood as Mood)) mood = status.mood as Mood;
-    if (status.model) model = status.model;
+    // Do not merge status.models (ALLOWED_MODELS allowlist) into the picker —
+    // live installed tags come only from fetchElucifiaModels() /api/elucifia/models.
+    if (seedModel && !modelSeeded) {
+      let preferred = '';
+      if (typeof localStorage !== 'undefined') {
+        try {
+          preferred = localStorage.getItem(MODEL_STORAGE_KEY)?.trim() || '';
+        } catch {
+          preferred = '';
+        }
+      }
+      if (preferred && models.includes(preferred)) {
+        setSelectedModel(preferred, { persist: false });
+      } else if (status.model && models.includes(status.model)) {
+        setSelectedModel(status.model, { persist: false });
+      } else if (models[0]) {
+        setSelectedModel(models[0], { persist: false });
+      } else {
+        modelSeeded = true;
+      }
+    }
     peerUp = Boolean(status.peer_up);
     voice = status.voice || voice;
     lane = status.chat_lane || lane;
@@ -316,7 +384,7 @@
           },
         ]);
         const status = await fetchElucifiaStatus();
-        applyStatus(status);
+        applyStatus(status, { seedModel: false });
       }
     } catch (err) {
       showReceipt([{ lane: 'wsp', ok: false, detail: err instanceof Error ? err.message : String(err) }]);
@@ -423,7 +491,7 @@
     let modelName = '';
     try {
       const [status, facts] = await Promise.all([fetchElucifiaStatus(), fetchElucifiaPeer()]);
-      applyStatus(status);
+      applyStatus(status, { seedModel: false });
       ok = facts.reachable !== false;
       modelName = facts.model || '';
       applyPeer({ ...facts, reachable: ok });
@@ -560,10 +628,40 @@
     return renderStudioMarkdown(text);
   }
 
-  async function refresh() {
+  async function refresh({ seedModel = false }: { seedModel?: boolean } = {}) {
     try {
       const status = await fetchElucifiaStatus();
-      applyStatus(status);
+      try {
+        const menu = await fetchElucifiaModels();
+        if (Array.isArray(menu.models) && menu.models.length > 0) {
+          // Replace (do not union with ALLOWED_MODELS / prior FALLBACK ghosts).
+          models = mergeModelLists(menu.models);
+        }
+        if (seedModel && !modelSeeded) {
+          let preferred = '';
+          if (typeof localStorage !== 'undefined') {
+            try {
+              preferred = localStorage.getItem(MODEL_STORAGE_KEY)?.trim() || '';
+            } catch {
+              preferred = '';
+            }
+          }
+          if (preferred && models.includes(preferred)) {
+            setSelectedModel(preferred, { persist: false });
+          } else if (typeof menu.default === 'string' && models.includes(menu.default)) {
+            setSelectedModel(menu.default, { persist: false });
+          } else if (status.model && models.includes(status.model)) {
+            setSelectedModel(status.model, { persist: false });
+          } else if (models[0]) {
+            setSelectedModel(models[0], { persist: false });
+          } else {
+            modelSeeded = true;
+          }
+        }
+      } catch {
+        /* keep FALLBACK_MODELS until the next successful models poll */
+      }
+      applyStatus(status, { seedModel: seedModel && !modelSeeded });
       const listed = await fetchElucifiaThreads();
       threads = listed.threads || [];
       const board = await fetchElucifiaJobs();
@@ -605,7 +703,12 @@
     if (!message || streaming) return;
     if (!messageOverride) draft = '';
     const refs = CONTEXT.filter((chip) => message.includes(chip));
-    turns = [...turns, { role: 'user', content: message, context_refs: refs }, { role: 'assistant', content: '' }];
+    const sendModel = model;
+    turns = [
+      ...turns,
+      { role: 'user', content: message, model: sendModel, context_refs: refs },
+      { role: 'assistant', content: '', model: sendModel },
+    ];
     const index = turns.length - 1;
     streaming = true;
     thinkSeconds = 0;
@@ -622,7 +725,7 @@
       const res = await fetch(`${asset('api/elucifia/')}chat`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ message, model, thread_id: threadId, stream: true }),
+        body: JSON.stringify({ message, model: sendModel, thread_id: threadId, stream: true }),
       });
       if (!res.ok || !res.body) {
         notice = `Chat failed (${res.status})`;
@@ -645,6 +748,7 @@
             done?: boolean;
             reply?: string;
             mood?: string;
+            model?: string;
             thread_id?: string;
             lane?: string;
             stub?: boolean;
@@ -660,10 +764,17 @@
             turns = turns.map((turn, n) => (n === index ? { ...turn, content: `${prior}${data.token}` } : turn));
           }
           if (data.done) {
+            const usedModel = data.model || sendModel;
             if (data.reply) {
               turns = turns.map((turn, n) =>
-                n === index ? { ...turn, content: data.reply || '', mood: data.mood } : turn,
+                n === index
+                  ? { ...turn, content: data.reply || '', mood: data.mood, model: usedModel }
+                  : n === index - 1
+                    ? { ...turn, model: turn.model || usedModel }
+                    : turn,
               );
+            } else {
+              turns = turns.map((turn, n) => (n === index || n === index - 1 ? { ...turn, model: turn.model || usedModel } : turn));
             }
             if (data.thread_id) threadId = data.thread_id;
             if (data.lane) lane = data.lane;
@@ -677,7 +788,7 @@
           }
         }
       }
-      await refresh();
+      await refresh({ seedModel: false });
       if (threadId) selectThread(threadId);
     } catch (err) {
       notice = err instanceof Error ? err.message : 'stream failed';
@@ -705,7 +816,7 @@
   function pickPalette(item: string) {
     const viewHit = VIEWS.find((v) => v.label === item);
     if (viewHit) view = viewHit.id;
-    else if (MODELS.includes(item)) model = item;
+    else if (models.includes(item)) setSelectedModel(item);
     else {
       const found = PRESETS.find((p) => p.name === item);
       if (found) {
@@ -1052,7 +1163,7 @@
         ]);
       }
     };
-    void refresh();
+    void refresh({ seedModel: true });
     void fetchElucifiaPeer().then((facts) => {
       const ok = facts.reachable !== false;
       applyPeer({ ...facts, reachable: ok });
@@ -1127,7 +1238,7 @@
     {personas}
     {peerLines}
     bind:model
-    models={MODELS}
+    models={models}
     bind:showThinking
     bind:sendOnEnter
     {menuThread}
@@ -1164,7 +1275,7 @@
         bind:seed
         bind:showAdvanced
         {gallery}
-        models={MODELS}
+        models={models}
         jobNames={PRESETS.map((item) => item.job)}
         {savedGraphs}
         thumb={(job, name) => asset(`api/elucifia/gallery/${job}/${name}`)}
@@ -1202,7 +1313,7 @@
         rows={workRows}
         {jobs}
         bind:model
-        models={MODELS}
+        models={models}
         bind:voice
         bind:showThinking
         bind:sendOnEnter
@@ -1212,6 +1323,7 @@
         vault={glance}
         onclear={clearWork}
         onsave={saveSettings}
+        onmodel={setSelectedModel}
       />
     {:else}
       <div class="traffic" class:pulse={trafficPulse} data-testid="elucifia-traffic-strip">
@@ -1259,7 +1371,7 @@
       <ElucifiaChatInput
         bind:draft
         bind:model
-        models={MODELS}
+        models={models}
         branch={active?.current_branch || 'main'}
         branches={active?.branches || []}
         {branchMenu}
@@ -1274,6 +1386,7 @@
         onfork={fork}
         onchip={addChip}
         onmodels={() => (modal = 'models')}
+        onmodel={setSelectedModel}
         onspeak={() => (autoSpeak = !autoSpeak)}
         onsend={() => send()}
         onkey={onKey}
@@ -1337,7 +1450,7 @@
     {modal}
     {modalTitle}
     {modalBody}
-    models={MODELS}
+    models={models}
     bind:personaEdit
     bind:editTurn
     {book}
@@ -1350,7 +1463,7 @@
     {paletteHits}
     {markdown}
     onclose={() => (modal = '')}
-    onmodel={(next) => { model = next; modal = ''; }}
+    onmodel={(next) => { setSelectedModel(next); modal = ''; }}
     onsave={saveTurn}
     onsavepersona={savePersona}
     onlightbox={() => (lightbox = '')}

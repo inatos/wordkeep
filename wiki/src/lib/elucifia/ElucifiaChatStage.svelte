@@ -117,7 +117,7 @@
             <button type="button" title="Copy this message" onclick={() => navigator.clipboard.writeText(turn.content)}><Icon name="copy" size="0.85rem" /> Copy</button>
             <button type="button" title="Distill this thread into Lorekeep" onclick={onpin}><Icon name="pin" size="0.85rem" /> Pin to Lorekeep</button>
           </div>
-          <span class="mark-line">{turn.role === 'user' ? 'Inatos' : 'Seraphina Elucifia'} · {model} · {turn.mood || mood} · {turn.tok_per_sec || lane}</span>
+          <span class="mark-line">{turn.role === 'user' ? 'Inatos' : 'Seraphina Elucifia'} · {turn.model || model} · {turn.mood || mood} · {turn.tok_per_sec || lane}</span>
         </footer>
       </div>
     </article>

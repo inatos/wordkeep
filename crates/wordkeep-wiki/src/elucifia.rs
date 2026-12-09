@@ -62,6 +62,19 @@ pub fn chat_stream(root: &Path, body: &str, on_token: &mut dyn FnMut(&str)) -> R
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let effort = parsed
+        .get("effort")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string());
+    let images = parsed
+        .get("images")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let outcome = chat_turn(
         root,
         &ChatRequest {
@@ -78,6 +91,8 @@ pub fn chat_stream(root: &Path, body: &str, on_token: &mut dyn FnMut(&str)) -> R
                 .to_string(),
             force_stub,
             local_endpoint: parsed.get("local").and_then(Value::as_bool).unwrap_or(false),
+            effort,
+            images,
         },
         on_token,
     )?;
@@ -120,6 +135,31 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(value["n_stages"], 0);
         assert_eq!(value["job"], "elucifia-wsp-stage");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chat_stream_preserves_qwen4_model_tag() {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("elucifia-wiki-qwen4-{n}"));
+        std::fs::create_dir_all(
+            root.join("tools/lorekeep/docs/personas/seraphina/memory"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("tools/lorekeep/docs/personas/seraphina/memory/state.md"),
+            "**Mood:** Attentive\n",
+        )
+        .unwrap();
+        let mut tokens = String::new();
+        let body = r#"{"message":"ping","model":"qwen4:35b-a3b","stub":true,"effort":"off"}"#;
+        let value = chat_stream(&root, body, &mut |tok| tokens.push_str(tok)).unwrap();
+        assert_eq!(value["model"], "qwen4:35b-a3b");
+        assert_eq!(value["stub"], true);
+        assert!(value["done"].as_bool().unwrap_or(false));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

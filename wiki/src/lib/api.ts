@@ -795,6 +795,8 @@ export function htmlIdForAnchor(anchor?: string): string {
 export type ElucifiaTurn = {
   role: string;
   content: string;
+  /** Model tag that produced / accompanied this turn. */
+  model?: string;
   mood?: string;
   thoughts?: string;
   salience?: string;
@@ -905,6 +907,7 @@ export type ElucifiaStatus = {
   train_queue?: ElucifiaTrainQueue;
   wsp?: ElucifiaWsp;
   lora_runtime_endpoint?: string;
+  frontier_runtime_endpoint?: string;
   rlsf?: {
     triples?: number;
     dpo?: number;
@@ -984,6 +987,10 @@ export type ElucifiaJob = {
 
 export function fetchElucifiaStatus() {
   return getJson<ElucifiaStatus>(`${API_BASE}/elucifia/status`);
+}
+
+export function fetchElucifiaModels() {
+  return getJson<{ models?: string[]; default?: string }>(`${API_BASE}/elucifia/models`);
 }
 
 export function fetchElucifiaPeer() {

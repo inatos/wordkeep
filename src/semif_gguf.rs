@@ -40,7 +40,19 @@ static WARM: Mutex<bool> = Mutex::new(false);
 
 fn verify_tokenizer(gguf: &Path, draft_src: &str, draft_rev: &str) -> (String, String) {
     let name = gguf.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if name.contains("Qwen3.5-4B") || name.contains("qwen35") || name.contains("Qwen3.5") {
+    let lower = name.to_ascii_lowercase();
+    // Qwen4 (incl. 27B placeholder) before Qwen3.5 — shared 248320 BPE vocab.
+    // llama-cpp-2 0.1.161 lacks qwen4exp; prefer HTTP teacher (ERESHKIGAL_QWEN4_URL).
+    if lower.contains("qwen4") {
+        eprintln!(
+            "[wordkeep semif] qwen4 GGUF ({name}): tokenizer pin = Qwen3.5-4B shared BPE; \
+             in-process load needs llama-cpp-2 > 0.1.161 for qwen4exp"
+        );
+        (
+            "Qwen/Qwen3.5-4B".into(),
+            "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a".into(),
+        )
+    } else if name.contains("Qwen3.5-4B") || name.contains("qwen35") || name.contains("Qwen3.5") {
         (
             "Qwen/Qwen3.5-4B".into(),
             "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a".into(),
