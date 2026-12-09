@@ -105,8 +105,8 @@
       else if (agent.state === 'suspended') counts.suspended += 1;
       else if (agent.state === 'checked_out') counts.checked_out += 1;
     }
-    counts.handoffs_open = viewHandoffs.filter((handoff) =>
-      ['offered', 'orphaned'].includes(handoff.derived_status || ''),
+    counts.handoffs_open = viewHandoffs.filter(
+      (handoff) => handoff.derived_status === 'offered',
     ).length;
     return counts;
   });

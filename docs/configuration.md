@@ -55,6 +55,7 @@ Lives at the **root of the repository you analyze** (the `--root` path).
 | `izakaya.ttl_secs` | Active lease. Default 300. Expiry marks an agent stale; it does not check them out. |
 | `izakaya.suspend_ttl_secs` | Lease used while `suspended`. Default 86400. |
 | `izakaya.orphan_secs` | Age before an unaccepted handoff from a checked-out agent is orphaned. Default 86400. |
+| `izakaya.handoff_retain_secs` | Age before accepted/orphaned handoffs are dropped from the board. Default 604800 (7 days). |
 | `izakaya.profiles_dir` | Declarative discovery profiles. Default `.wordkeep/izakaya/profiles`. Profiles cannot declare shell or command keys. |
 | `test_command` | Prefix for `test_map` filter hints and `knowledge_upsert` pitfall verify lines. |
 
@@ -74,7 +75,7 @@ Template: [`.wordkeep/config.example.json`](../.wordkeep/config.example.json).
 | (default) | Speak MCP over stdio |
 | `run-record` | Record gate/run metadata without executing commands |
 | `tacet on\|off\|status` | Workspace silence latch (`--mode turn\|session` with `on`) |
-| `izakaya` | Presence, handoffs, and `policy list\|evaluate\|promote\|retire` |
+| `izakaya` | Presence, handoffs, `compact`, `prune [--stale] [--all-orphans]`, and `policy list\|evaluate\|promote\|retire` |
 | `dashboard` | Live savings UI (`--features dashboard`) |
 
 | Variable | Effect |
@@ -87,6 +88,7 @@ Template: [`.wordkeep/config.example.json`](../.wordkeep/config.example.json).
 | `WORDKEEP_IZAKAYA_TTL_SECS` | Override `izakaya.ttl_secs` |
 | `WORDKEEP_IZAKAYA_SUSPEND_TTL_SECS` | Override `izakaya.suspend_ttl_secs` |
 | `WORDKEEP_IZAKAYA_ORPHAN_SECS` | Override `izakaya.orphan_secs` |
+| `WORDKEEP_IZAKAYA_HANDOFF_RETAIN_SECS` | Override `izakaya.handoff_retain_secs` |
 | `WORDKEEP_IZAKAYA_NOW` | Test clock (integer unix seconds). Not for agents. |
 
 Caches and telemetry persist under `<cache-base>/wordkeep/`. Workspace-scoped

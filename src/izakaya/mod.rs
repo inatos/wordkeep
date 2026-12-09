@@ -19,8 +19,9 @@ const HELP: &str = "\
 wordkeep izakaya status [--agent ID] [--state checked_in|live_code|suspended|checked_out|stale] [--format json]
 wordkeep izakaya check-in --agent ID [--task TEXT] [--claim PATH] [--force] [--no-git]
 wordkeep izakaya update --agent ID --lease LEASE [--state live_code|suspended|checked_in] [--checkpoint REF]
-wordkeep izakaya check-out --agent ID --lease LEASE [--reason completed|handed_off|abandoned] [--handoff-to ID]
+wordkeep izakaya check-out --agent ID --lease LEASE [--reason completed|handed_off|abandoned] [--summary TEXT] [--handoff-to ID]
 wordkeep izakaya compact
+wordkeep izakaya prune [--stale] [--all-orphans]
 wordkeep izakaya policy list
 wordkeep izakaya policy evaluate --spec FILE [--profile ID]
 wordkeep izakaya policy promote --spec FILE [--profile ID]
@@ -33,7 +34,7 @@ pub fn cli(root: &Path, argv: &[String]) -> Result<String, String> {
     }
     match argv[0].as_str() {
         "check-in" => crate::tacet::gate_write(root, "izakaya_check_in")?,
-        "update" | "compact" => crate::tacet::gate_write(root, "izakaya_update")?,
+        "update" | "compact" | "prune" => crate::tacet::gate_write(root, "izakaya_update")?,
         "check-out" => crate::tacet::gate_write(root, "izakaya_check_out")?,
         _ => {}
     }
@@ -64,6 +65,16 @@ pub fn cli(root: &Path, argv: &[String]) -> Result<String, String> {
             render(value, format.as_deref())
         }
         "compact" => store::compact_now(root),
+        "prune" => {
+            let args = parse_flags(&argv[1..])?;
+            store::prune_now(
+                root,
+                args.get("stale").and_then(Value::as_bool).unwrap_or(false),
+                args.get("all_orphans")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            )
+        }
         "policy" => policy_cli(root, &argv[1..]),
         other => Err(format!("unknown izakaya command {other}\n{HELP}")),
     }
@@ -159,11 +170,12 @@ pub fn mcp_tools(root: PathBuf) -> Vec<mcp::Tool> {
             "format":{"type":"string"},
             "token_budget":{"type":"integer"}
         },"required":["agent_id"]})),
-        tool(&root, "izakaya_check_out", "Release claims and close this incarnation. reason completed|done|handed_off|abandoned. handed_off requires a handoff capsule referencing MAS/notes; Izakaya does not call mas_finalize. Auto-resolves lease_id when agent_id has an active lease. Idempotent if already checked out.", json!({"type":"object","properties":{
+        tool(&root, "izakaya_check_out", "Release claims and close this incarnation. reason completed|done|handed_off|abandoned. Only handed_off creates an offered handoff capsule (requires summary/mas_session/note_ref). completed/abandoned may pass summary without offering. Izakaya does not call mas_finalize. Auto-resolves lease_id when agent_id has an active lease. Idempotent if already checked out.", json!({"type":"object","properties":{
             "agent_id":{"type":"string"},
             "lease_id":{"type":"string","description":"Optional when agent_id has an active lease."},
             "reason":{"type":"string"},
-            "handoff":{"type":"object","additionalProperties":true},
+            "summary":{"type":"string","description":"Optional closeout summary. For completed/abandoned this does not create a handoff offer."},
+            "handoff":{"type":"object","description":"Only used when reason is handed_off. Creates an offered handoff capsule.","additionalProperties":true},
             "idempotency_key":{"type":"string"},
             "expected_revision":{"type":"integer"},
             "format":{"type":"string"},
@@ -328,6 +340,12 @@ fn parse_flags(argv: &[String]) -> Result<Value, String> {
             }
             "--include-checked-out" => {
                 obj.insert("include_checked_out".into(), json!(true));
+            }
+            "--stale" => {
+                obj.insert("stale".into(), json!(true));
+            }
+            "--all-orphans" => {
+                obj.insert("all_orphans".into(), json!(true));
             }
             other => return Err(format!("unknown flag {other}")),
         }

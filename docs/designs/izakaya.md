@@ -40,14 +40,19 @@ already checked out.
 
 ## Handoffs
 
-Long prose still goes through `mas_post` with `kind: "handoff"`. Checkout then
-stores a capsule: recipient, summary, `mas_session`, `mas_entry_id`, `note_ref`,
-run ids, artifacts, checkpoint, anchors, commands, constraints.
+Long prose still goes through `mas_post` with `kind: "handoff"`. Only
+`reason: "handed_off"` checkout stores an offered capsule: recipient, summary,
+`mas_session`, `mas_entry_id`, `note_ref`, run ids, artifacts, checkpoint,
+anchors, commands, constraints. `completed` / `abandoned` may pass a top-level
+`summary` without creating an offer.
 
 Izakaya never calls `mas_finalize`. The recipient acknowledges by checking in
-with `handoff_id`. Unaccepted offers stay `offered`. They become `orphaned`
-only after the offering agent is checked out, the recipient is missing or also
-checked out, and `izakaya.orphan_secs` has elapsed.
+with `handoff_id`. Unaccepted offers stay `offered` and count as **Open** on
+the wiki. They become `orphaned` (not Open) after the offering agent is checked
+out, the recipient is missing or also checked out, and `izakaya.orphan_secs`
+has elapsed. Accepted and orphaned handoffs stop pinning checked-out tombstones
+and age out after `izakaya.handoff_retain_secs` (default 7 days). Hygiene:
+`wordkeep izakaya prune [--stale] [--all-orphans]`.
 
 ## Cooperative protocol
 

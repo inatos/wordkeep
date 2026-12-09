@@ -11,9 +11,30 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const ORPHAN_SECS: u64 = 86_400;
+const DEFAULT_ORPHAN_SECS: u64 = 86_400;
 const MAX_EVENTS: usize = 24;
 const MAX_FINDINGS: usize = 16;
+
+fn orphan_secs(root: &Path) -> u64 {
+    if let Ok(raw) = std::env::var("WORDKEEP_IZAKAYA_ORPHAN_SECS") {
+        if let Ok(v) = raw.parse::<u64>() {
+            return v;
+        }
+    }
+    let config_path = root.join(".wordkeep/config.json");
+    if let Ok(raw) = std::fs::read_to_string(config_path) {
+        if let Ok(cfg) = serde_json::from_str::<Value>(&raw) {
+            if let Some(v) = cfg
+                .get("izakaya")
+                .and_then(|m| m.get("orphan_secs"))
+                .and_then(Value::as_u64)
+            {
+                return v;
+            }
+        }
+    }
+    DEFAULT_ORPHAN_SECS
+}
 
 pub(crate) fn board(root: &Path) -> Value {
     let now = now_secs();
@@ -57,6 +78,7 @@ pub(crate) fn board(root: &Path) -> Value {
     };
     let seq = u64_field(&projection, "seq");
     let journal_seq = last_event_seq(&events_path).unwrap_or(seq);
+    let orphan = orphan_secs(root);
     let agents = projection
         .get("agents")
         .and_then(Value::as_array)
@@ -69,7 +91,7 @@ pub(crate) fn board(root: &Path) -> Value {
         .map(|items| {
             items
                 .iter()
-                .map(|handoff| handoff_view(handoff, &agent_views, now))
+                .map(|handoff| handoff_view(handoff, &agent_views, now, orphan))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -137,14 +159,10 @@ fn counts(agents: &[Value], handoffs: &[Value]) -> Value {
             _ => {}
         }
     }
+    // Open = live offered only. Orphaned is retained for history but not an open claim.
     let handoffs_open = handoffs
         .iter()
-        .filter(|h| {
-            matches!(
-                h.get("derived_status").and_then(Value::as_str),
-                Some("offered" | "orphaned")
-            )
-        })
+        .filter(|h| h.get("derived_status").and_then(Value::as_str) == Some("offered"))
         .count() as u64;
     json!({
         "live_code": live_code,
@@ -219,39 +237,39 @@ fn agent_view(agent: &Value, now: u64) -> Value {
     })
 }
 
-fn handoff_view(handoff: &Value, agents: &[Value], now: u64) -> Value {
-    let status = handoff
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("offered");
-    let from = handoff.get("from").and_then(Value::as_str).unwrap_or("");
-    let to = handoff.get("to").and_then(Value::as_str).unwrap_or("");
-    let created_at = u64_field(handoff, "created_at");
-    let from_gone = agents.iter().any(|agent| {
-        agent.get("agent_id").and_then(Value::as_str) == Some(from)
-            && agent.get("state").and_then(Value::as_str) == Some("checked_out")
-    }) || !agents
-        .iter()
-        .any(|agent| agent.get("agent_id").and_then(Value::as_str) == Some(from));
-    let derived = if status == "accepted" {
-        "accepted"
-    } else if status == "offered"
-        && from_gone
-        && created_at > 0
-        && now.saturating_sub(created_at) >= ORPHAN_SECS
-        && (to.is_empty()
-            || agents.iter().any(|agent| {
-                agent.get("agent_id").and_then(Value::as_str) == Some(to)
-                    && agent.get("state").and_then(Value::as_str) == Some("checked_out")
-            })
-            || !agents
-                .iter()
-                .any(|agent| agent.get("agent_id").and_then(Value::as_str) == Some(to)))
-    {
-        "orphaned"
-    } else {
-        status
-    };
+fn handoff_view(handoff: &Value, agents: &[Value], now: u64, orphan_secs: u64) -> Value {
+      let status = handoff
+          .get("status")
+          .and_then(Value::as_str)
+          .unwrap_or("offered");
+      let from = handoff.get("from").and_then(Value::as_str).unwrap_or("");
+      let to = handoff.get("to").and_then(Value::as_str).unwrap_or("");
+      let created_at = u64_field(handoff, "created_at");
+      let from_gone = agents.iter().any(|agent| {
+          agent.get("agent_id").and_then(Value::as_str) == Some(from)
+              && agent.get("state").and_then(Value::as_str) == Some("checked_out")
+      }) || !agents
+          .iter()
+          .any(|agent| agent.get("agent_id").and_then(Value::as_str) == Some(from));
+      let derived = if status == "accepted" {
+          "accepted"
+      } else if status == "offered"
+          && from_gone
+          && created_at > 0
+          && now.saturating_sub(created_at) >= orphan_secs
+          && (to.is_empty()
+              || agents.iter().any(|agent| {
+                  agent.get("agent_id").and_then(Value::as_str) == Some(to)
+                      && agent.get("state").and_then(Value::as_str) == Some("checked_out")
+              })
+              || !agents
+                  .iter()
+                  .any(|agent| agent.get("agent_id").and_then(Value::as_str) == Some(to)))
+      {
+          "orphaned"
+      } else {
+          status
+      };
     json!({
         "id": handoff.get("id").and_then(Value::as_str).unwrap_or(""),
         "from": from,
@@ -517,7 +535,8 @@ fn worktree_label(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::paths_overlap;
+    use super::{counts, paths_overlap};
+    use serde_json::json;
 
     #[test]
     fn path_prefix_overlap_matches_izakaya_claims() {
@@ -525,5 +544,18 @@ mod tests {
         assert!(!paths_overlap("src/a", "src/ab"));
         assert!(!paths_overlap("", "src"));
         assert!(paths_overlap("src/a/", "/src/a"));
+    }
+
+    #[test]
+    fn open_handoffs_count_excludes_orphaned() {
+        let agents = vec![];
+        let handoffs = vec![
+            json!({"derived_status": "offered"}),
+            json!({"derived_status": "orphaned"}),
+            json!({"derived_status": "accepted"}),
+            json!({"derived_status": "offered"}),
+        ];
+        let c = counts(&agents, &handoffs);
+        assert_eq!(c["handoffs_open"], 2);
     }
 }

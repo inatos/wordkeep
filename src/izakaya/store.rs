@@ -19,7 +19,9 @@ use crate::workspace;
 const MAX_IDEMPOTENCY: usize = 256;
 const MAX_MESSAGES: usize = 64;
 const MAX_HANDOFFS: usize = 256;
-/// Drop checked-out agents from the projection unless a handoff still references them.
+/// Cap retained accepted/orphaned handoffs after age-based GC; newest `created_at` win.
+const MAX_CLOSED_HANDOFFS: usize = 32;
+/// Drop checked-out agents from the projection unless a live offered handoff still references them.
 const MAX_CHECKED_OUT_RETAIN: usize = 0;
 /// Cap retained expired (stale) agents on the board; newest `last_seen_at` win.
 const MAX_STALE_AGENTS: usize = 32;
@@ -793,17 +795,20 @@ fn apply_update(proj: &mut Projection, event: &Event) {
     if let Some(head) = opt_str(body, "head_oid") {
         agent.head_oid = head;
     }
-    if let Some(note) = body.get("note") {
-        if proj.messages.len() >= MAX_MESSAGES {
-            proj.messages.remove(0);
+    if let Some(note) = body.get("note").filter(|v| v.is_object()) {
+        let note_body = str_or(note, "body");
+        if !note_body.trim().is_empty() {
+            if proj.messages.len() >= MAX_MESSAGES {
+                proj.messages.remove(0);
+            }
+            proj.messages.push(Note {
+                seq: event.seq,
+                from: event.agent_id.clone(),
+                to: str_or(note, "to"),
+                body: note_body,
+                acked: false,
+            });
         }
-        proj.messages.push(Note {
-            seq: event.seq,
-            from: event.agent_id.clone(),
-            to: str_or(note, "to"),
-            body: str_or(note, "body"),
-            acked: false,
-        });
     }
     if let Some(acks) = body.get("ack_seqs").and_then(Value::as_array) {
         for ack in acks {
@@ -829,29 +834,39 @@ fn apply_check_out(proj: &mut Projection, event: &Event) {
     agent.dirty_paths.clear();
     agent.blockers.clear();
     agent.checkout_reason = opt_str(&event.body, "reason");
-    if let Some(h) = event.body.get("handoff") {
-        if proj.handoffs.len() >= MAX_HANDOFFS {
-            proj.handoffs.remove(0);
+    if let Some(summary) = opt_str(&event.body, "summary") {
+        if !summary.is_empty() {
+            agent.summary = summary;
         }
-        proj.handoffs.push(Handoff {
-            id: str_or(h, "id"),
-            from: event.agent_id.clone(),
-            to: str_or(h, "to"),
-            status: "offered".into(),
-            summary: str_or(h, "summary"),
-            mas_session: opt_str(h, "mas_session"),
-            mas_entry_id: h.get("mas_entry_id").and_then(Value::as_u64),
-            note_ref: opt_str(h, "note_ref"),
-            run_ids: strs(h, "run_ids"),
-            artifacts: strs(h, "artifacts"),
-            checkpoint: opt_str(h, "checkpoint"),
-            anchors: strs(h, "anchors"),
-            commands: strs(h, "commands"),
-            constraints: strs(h, "constraints"),
-            created_seq: event.seq,
-            created_at: event.ts,
-            accepted_by: None,
-        });
+    }
+    let reason = agent.checkout_reason.as_deref().unwrap_or("completed");
+    // Only handed_off creates an offered handoff. Legacy journals may still carry a
+    // handoff object on completed/abandoned; ignore those on apply.
+    if reason == "handed_off" {
+        if let Some(h) = event.body.get("handoff").filter(|v| v.is_object()) {
+            if proj.handoffs.len() >= MAX_HANDOFFS {
+                proj.handoffs.remove(0);
+            }
+            proj.handoffs.push(Handoff {
+                id: str_or(h, "id"),
+                from: event.agent_id.clone(),
+                to: str_or(h, "to"),
+                status: "offered".into(),
+                summary: str_or(h, "summary"),
+                mas_session: opt_str(h, "mas_session"),
+                mas_entry_id: h.get("mas_entry_id").and_then(Value::as_u64),
+                note_ref: opt_str(h, "note_ref"),
+                run_ids: strs(h, "run_ids"),
+                artifacts: strs(h, "artifacts"),
+                checkpoint: opt_str(h, "checkpoint"),
+                anchors: strs(h, "anchors"),
+                commands: strs(h, "commands"),
+                constraints: strs(h, "constraints"),
+                created_seq: event.seq,
+                created_at: event.ts,
+                accepted_by: None,
+            });
+        }
     }
 }
 
@@ -902,7 +917,12 @@ pub fn read(root: &Path) -> Result<Snapshot, String> {
         });
     }
     let _lock = GroupLock::acquire(&dir)?;
-    load_locked(&dir, &id)
+    load_locked(
+        &dir,
+        &id,
+        crate::config::izakaya_orphan_secs(root),
+        crate::config::izakaya_handoff_retain_secs(root),
+    )
 }
 
 /// Full journal (under lock). Used by Dream-RSI replay; presence hot path uses [`read`].
@@ -941,13 +961,18 @@ pub fn distill_baseline_tokens(root: &Path) -> u64 {
     (events + projection) / 4
 }
 
-fn load_locked(dir: &Path, coordination_id: &str) -> Result<Snapshot, String> {
+fn load_locked(
+    dir: &Path,
+    coordination_id: &str,
+    orphan_secs: u64,
+    retain_secs: u64,
+) -> Result<Snapshot, String> {
     let path = projection_path(dir);
     let tip = peek_last_event_seq(&events_path(dir));
     if let Some(v) = workspace::read_json(&path)? {
         if let Some(mut p) = Projection::from_value(&v) {
             if p.coordination_id == coordination_id && tip.is_some_and(|seq| seq == p.seq) {
-                if gc_projection(&mut p, now_secs()) {
+                if gc_projection(&mut p, now_secs(), orphan_secs, retain_secs) {
                     let _ = workspace::write_atomic_json(&path, &p.to_value());
                 }
                 let events = load_recent_events(dir, JOURNAL_KEEP_TAIL)?;
@@ -963,7 +988,7 @@ fn load_locked(dir: &Path, coordination_id: &str) -> Result<Snapshot, String> {
 
     let events = load_events(dir)?;
     let mut rebuilt = fold(&events, coordination_id);
-    let _ = gc_projection(&mut rebuilt, now_secs());
+    let _ = gc_projection(&mut rebuilt, now_secs(), orphan_secs, retain_secs);
     let _ = workspace::write_atomic_json(&path, &rebuilt.to_value());
     maybe_compact(dir, &rebuilt, &events)?;
     let events = load_recent_events(dir, JOURNAL_KEEP_TAIL).unwrap_or(events);
@@ -973,17 +998,64 @@ fn load_locked(dir: &Path, coordination_id: &str) -> Result<Snapshot, String> {
     })
 }
 
-/// Returns true when the projection lost agents or handoffs.
-fn gc_projection(proj: &mut Projection, now: u64) -> bool {
+/// Returns true when the projection lost agents, handoffs, or messages.
+fn gc_projection(proj: &mut Projection, now: u64, orphan_secs: u64, retain_secs: u64) -> bool {
+    let before_messages = proj.messages.len();
+    proj.messages.retain(|m| !m.body.trim().is_empty());
+
+    // Drop aged accepted/orphaned handoffs; keep live offered offers.
+    let before_handoffs = proj.handoffs.len();
+    proj.handoffs.retain(|h| {
+        let derived = derived_handoff_status(h, &proj.agents, now, orphan_secs);
+        match derived.as_str() {
+            "offered" => true,
+            "accepted" | "orphaned" => now.saturating_sub(h.created_at) < retain_secs,
+            _ => true,
+        }
+    });
+
+    // Cap closed/orphaned handoffs to the newest MAX_CLOSED_HANDOFFS; live offered stay.
+    let mut closed: Vec<(u64, usize)> = proj
+        .handoffs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let derived = derived_handoff_status(h, &proj.agents, now, orphan_secs);
+            if derived == "offered" {
+                None
+            } else {
+                Some((h.created_at, i))
+            }
+        })
+        .collect();
+    if closed.len() > MAX_CLOSED_HANDOFFS {
+        closed.sort_by_key(|b| std::cmp::Reverse(b.0));
+        let drop_idx: BTreeSet<usize> = closed
+            .into_iter()
+            .skip(MAX_CLOSED_HANDOFFS)
+            .map(|(_, i)| i)
+            .collect();
+        let mut i = 0;
+        proj.handoffs.retain(|_| {
+            let keep = !drop_idx.contains(&i);
+            i += 1;
+            keep
+        });
+    }
+
+    if proj.handoffs.len() > MAX_HANDOFFS {
+        let drop_n = proj.handoffs.len() - MAX_HANDOFFS;
+        proj.handoffs.drain(0..drop_n);
+    }
+
+    // Only live offered handoffs pin checked-out tombstones.
     let mut referenced = BTreeSet::new();
     for h in &proj.handoffs {
-        if h.status == "offered" || h.status == "accepted" {
+        let derived = derived_handoff_status(h, &proj.agents, now, orphan_secs);
+        if derived == "offered" {
             referenced.insert(h.from.clone());
             if !h.to.is_empty() {
                 referenced.insert(h.to.clone());
-            }
-            if let Some(by) = &h.accepted_by {
-                referenced.insert(by.clone());
             }
         }
     }
@@ -1031,12 +1103,6 @@ fn gc_projection(proj: &mut Projection, now: u64) -> bool {
         proj.agents.remove(&id);
     }
 
-    let before_handoffs = proj.handoffs.len();
-    if proj.handoffs.len() > MAX_HANDOFFS {
-        let drop_n = proj.handoffs.len() - MAX_HANDOFFS;
-        proj.handoffs.drain(0..drop_n);
-    }
-
     // Historical check-ins stored full advisory boards in idempotency hits (~100KiB each).
     for hit in proj.idempotency.values_mut() {
         if hit.result.len() > model::MAX_JOURNAL_RESULT_CHARS {
@@ -1045,7 +1111,10 @@ fn gc_projection(proj: &mut Projection, now: u64) -> bool {
         }
     }
 
-    trimmed || proj.agents.len() != before_agents || proj.handoffs.len() != before_handoffs
+    trimmed
+        || proj.agents.len() != before_agents
+        || proj.handoffs.len() != before_handoffs
+        || proj.messages.len() != before_messages
 }
 
 fn journal_file_bloated(dir: &Path) -> bool {
@@ -1099,9 +1168,16 @@ pub fn compact_now(root: &Path) -> Result<String, String> {
     if !dir.exists() {
         return Ok("izakaya compact - no journal".into());
     }
+    let orphan_secs = crate::config::izakaya_orphan_secs(root);
+    let retain_secs = crate::config::izakaya_handoff_retain_secs(root);
     let _lock = GroupLock::acquire(&dir)?;
-    let mut snap = load_locked(&dir, &id)?;
-    let _ = gc_projection(&mut snap.projection, now_secs());
+    let mut snap = load_locked(&dir, &id, orphan_secs, retain_secs)?;
+    let _ = gc_projection(
+        &mut snap.projection,
+        now_secs(),
+        orphan_secs,
+        retain_secs,
+    );
     workspace::write_atomic_json(&projection_path(&dir), &snap.projection.to_value())?;
     let all = load_events(&dir)?;
     let before = std::fs::metadata(events_path(&dir))
@@ -1114,6 +1190,98 @@ pub fn compact_now(root: &Path) -> Result<String, String> {
     Ok(format!(
         "izakaya compact - seq {} events {before} -> {after} bytes",
         snap.projection.seq
+    ))
+}
+
+/// Hygiene pass: drop orphaned / mistaken completed offers, blank notes, optional stale leases.
+pub fn prune_now(root: &Path, include_stale: bool, all_orphans: bool) -> Result<String, String> {
+    let id = coordination_id(root);
+    let dir = group_dir(root);
+    if !dir.exists() {
+        return Ok("izakaya prune - no journal".into());
+    }
+    let orphan_secs = crate::config::izakaya_orphan_secs(root);
+    let retain_secs = crate::config::izakaya_handoff_retain_secs(root);
+    let _lock = GroupLock::acquire(&dir)?;
+    let mut snap = load_locked(&dir, &id, orphan_secs, retain_secs)?;
+    let now = now_secs();
+    let before_handoffs = snap.projection.handoffs.len();
+    let before_messages = snap.projection.messages.len();
+    let before_agents = snap.projection.agents.len();
+
+    // Drop blank notes first.
+    snap.projection.messages.retain(|m| !m.body.trim().is_empty());
+
+    // Remove orphaned offers and legacy completed/abandoned "offers".
+    // --all-orphans also drops live unclaimed offered capsules (empty `to`) from
+    // checked-out agents — session closeouts nobody will accept.
+    snap.projection.handoffs.retain(|h| {
+        let derived = derived_handoff_status(h, &snap.projection.agents, now, orphan_secs);
+        if derived == "orphaned" {
+            return false;
+        }
+        if h.status == "offered" {
+            if let Some(from) = snap.projection.agents.get(&h.from) {
+                match from.checkout_reason.as_deref() {
+                    Some("completed") | Some("abandoned") => return false,
+                    _ => {}
+                }
+                if all_orphans
+                    && h.to.is_empty()
+                    && from.state == AgentState::CheckedOut.as_str()
+                {
+                    return false;
+                }
+            } else if all_orphans && h.to.is_empty() {
+                return false;
+            }
+        }
+        true
+    });
+
+    let mut stale_closed = 0usize;
+    if include_stale {
+        let mut ids = Vec::new();
+        for (id, agent) in &snap.projection.agents {
+            let Ok(state) = AgentState::parse(&agent.state) else {
+                continue;
+            };
+            if state != AgentState::CheckedOut && model::is_stale(state, agent.expires_at, now) {
+                ids.push(id.clone());
+            }
+        }
+        for id in ids {
+            if let Some(agent) = snap.projection.agents.get_mut(&id) {
+                agent.state = AgentState::CheckedOut.as_str().to_string();
+                agent.claims.clear();
+                agent.dirty_paths.clear();
+                agent.blockers.clear();
+                agent.checkout_reason = Some("abandoned".into());
+                agent.last_seen_at = now;
+                stale_closed += 1;
+            }
+        }
+    }
+
+    let _ = gc_projection(&mut snap.projection, now, orphan_secs, retain_secs);
+    workspace::write_atomic_json(&projection_path(&dir), &snap.projection.to_value())?;
+    let all = load_events(&dir)?;
+    let before = std::fs::metadata(events_path(&dir))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    compact_journal(&dir, &snap.projection, &all)?;
+    let after = std::fs::metadata(events_path(&dir))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    Ok(format!(
+        "izakaya prune - seq {} handoffs {} -> {} messages {} -> {} agents {} -> {} stale_closed {stale_closed} journal {before} -> {after} bytes",
+        snap.projection.seq,
+        before_handoffs,
+        snap.projection.handoffs.len(),
+        before_messages,
+        snap.projection.messages.len(),
+        before_agents,
+        snap.projection.agents.len(),
     ))
 }
 
@@ -1239,8 +1407,10 @@ pub struct Prepared {
 pub fn commit(root: &Path, prepared: Prepared) -> Result<Value, String> {
     let id = coordination_id(root);
     let dir = group_dir(root);
+    let orphan_secs = crate::config::izakaya_orphan_secs(root);
+    let retain_secs = crate::config::izakaya_handoff_retain_secs(root);
     let _lock = GroupLock::acquire(&dir)?;
-    let snap = load_locked(&dir, &id)?;
+    let snap = load_locked(&dir, &id, orphan_secs, retain_secs)?;
     if let Some(key) = &prepared.idempotency_key {
         if let Some(hit) = snap.projection.idempotency.get(key) {
             return Ok(json!({
@@ -1266,7 +1436,7 @@ pub fn commit(root: &Path, prepared: Prepared) -> Result<Value, String> {
     };
     let mut next = snap.projection.clone();
     apply(&mut next, &event);
-    let _ = gc_projection(&mut next, ts);
+    let _ = gc_projection(&mut next, ts, orphan_secs, retain_secs);
     let mut rendered = (prepared.result_fn)(&next, &event);
     let full_text = rendered
         .get("text")
@@ -1620,6 +1790,218 @@ mod tests {
         assert_eq!(coordination_id(&root), coordination_id(&wt));
         assert_ne!(workspace::workspace_id(&root), workspace::workspace_id(&wt));
         let _ = std::fs::remove_dir_all(&wt);
+        std::env::remove_var("XDG_CACHE_HOME");
+        let _ = std::fs::remove_dir_all(&cache);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orphaned_handoffs_do_not_pin_checked_out_agents() {
+        let (_g, root, cache) = isolated("unpin");
+        std::env::set_var("WORDKEEP_IZAKAYA_ORPHAN_SECS", "10");
+        std::env::set_var("WORDKEEP_IZAKAYA_HANDOFF_RETAIN_SECS", "10_000");
+        std::env::set_var("WORDKEEP_IZAKAYA_NOW", "1000");
+        let inn = Prepared {
+            kind: "check_in".into(),
+            agent_id: "alpha".into(),
+            lease_id: "L1".into(),
+            idempotency_key: None,
+            body: json!({
+                "state": "checked_in",
+                "revision": 1,
+                "checked_in_at": 1000,
+                "expires_at": 2000,
+                "ttl_secs": 1000,
+                "dirty_paths": [],
+                "claims": []
+            }),
+            result_fn: |_, e| json!({"text": format!("in {}", e.agent_id)}),
+        };
+        commit(&root, inn).unwrap();
+        let out = Prepared {
+            kind: "check_out".into(),
+            agent_id: "alpha".into(),
+            lease_id: "L1".into(),
+            idempotency_key: None,
+            body: json!({
+                "reason": "handed_off",
+                "revision": 2,
+                "handoff": {
+                    "id": "h2",
+                    "to": "",
+                    "summary": "continue later"
+                }
+            }),
+            result_fn: |_, e| json!({"text": format!("out {}", e.agent_id)}),
+        };
+        commit(&root, out).unwrap();
+        let mid = read(&root).unwrap();
+        assert!(
+            mid.projection.agents.contains_key("alpha"),
+            "live offered still pins the giver"
+        );
+        assert_eq!(mid.projection.handoffs.len(), 1);
+
+        // Age past orphan_secs: derived orphaned → unpin + retain until handoff_retain_secs.
+        std::env::set_var("WORDKEEP_IZAKAYA_NOW", "1020");
+        let aged = read(&root).unwrap();
+        assert!(
+            !aged.projection.agents.contains_key("alpha"),
+            "orphaned handoff must not pin checked_out tombstone"
+        );
+        assert_eq!(aged.projection.handoffs.len(), 1);
+        assert_eq!(
+            derived_handoff_status(
+                &aged.projection.handoffs[0],
+                &aged.projection.agents,
+                1020,
+                10
+            ),
+            "orphaned"
+        );
+
+        std::env::remove_var("WORDKEEP_IZAKAYA_ORPHAN_SECS");
+        std::env::remove_var("WORDKEEP_IZAKAYA_HANDOFF_RETAIN_SECS");
+        std::env::remove_var("WORDKEEP_IZAKAYA_NOW");
+        std::env::remove_var("XDG_CACHE_HOME");
+        let _ = std::fs::remove_dir_all(&cache);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_drops_orphaned_and_legacy_completed_offers() {
+        let (_g, root, cache) = isolated("prune");
+        std::env::set_var("WORDKEEP_IZAKAYA_ORPHAN_SECS", "10");
+        std::env::set_var("WORDKEEP_IZAKAYA_NOW", "1000");
+        let dir = group_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut proj = Projection::empty(coordination_id(&root));
+        proj.seq = 5;
+        proj.updated_at = 1000;
+        proj.agents.insert(
+            "old".into(),
+            Agent {
+                agent_id: "old".into(),
+                lease_id: "L".into(),
+                revision: 2,
+                state: "checked_out".into(),
+                role: String::new(),
+                task: String::new(),
+                summary: String::new(),
+                mas_session: None,
+                checked_in_at: 1,
+                last_seen_at: 900,
+                expires_at: 1,
+                ttl_secs: 100,
+                workspace_id: String::new(),
+                worktree: String::new(),
+                branch: String::new(),
+                base_oid: String::new(),
+                head_oid: String::new(),
+                dirty_paths: Vec::new(),
+                claims: Vec::new(),
+                blockers: Vec::new(),
+                checkpoint: None,
+                checkout_reason: Some("completed".into()),
+            },
+        );
+        proj.agents.insert(
+            "stale-one".into(),
+            Agent {
+                agent_id: "stale-one".into(),
+                lease_id: "Ls".into(),
+                revision: 1,
+                state: "checked_in".into(),
+                role: String::new(),
+                task: "forgotten".into(),
+                summary: String::new(),
+                mas_session: None,
+                checked_in_at: 1,
+                last_seen_at: 1,
+                expires_at: 10,
+                ttl_secs: 10,
+                workspace_id: String::new(),
+                worktree: String::new(),
+                branch: String::new(),
+                base_oid: String::new(),
+                head_oid: String::new(),
+                dirty_paths: Vec::new(),
+                claims: Vec::new(),
+                blockers: Vec::new(),
+                checkpoint: None,
+                checkout_reason: None,
+            },
+        );
+        proj.handoffs.push(Handoff {
+            id: "h-legacy".into(),
+            from: "old".into(),
+            to: String::new(),
+            status: "offered".into(),
+            summary: "mistaken completed offer".into(),
+            mas_session: None,
+            mas_entry_id: None,
+            note_ref: None,
+            run_ids: Vec::new(),
+            artifacts: Vec::new(),
+            checkpoint: None,
+            anchors: Vec::new(),
+            commands: Vec::new(),
+            constraints: Vec::new(),
+            created_seq: 4,
+            created_at: 900,
+            accepted_by: None,
+        });
+        proj.messages.push(Note {
+            seq: 3,
+            from: "old".into(),
+            to: String::new(),
+            body: String::new(),
+            acked: false,
+        });
+        workspace::write_atomic_json(&projection_path(&dir), &proj.to_value()).unwrap();
+        let snap_evt = Event {
+            v: SCHEMA_VERSION,
+            seq: 5,
+            id: "snap5".into(),
+            idempotency_key: None,
+            ts: 1000,
+            kind: "snapshot".into(),
+            agent_id: "izakaya".into(),
+            lease_id: String::new(),
+            result: String::new(),
+            body: proj.to_value(),
+        };
+        append_event(&dir, &snap_evt).unwrap();
+
+        let text = prune_now(&root, true, true).unwrap();
+        assert!(text.contains("handoffs"), "{text}");
+        let after = read(&root).unwrap();
+        assert!(
+            after.projection.handoffs.is_empty(),
+            "{:?}",
+            after.projection.handoffs
+        );
+        assert!(
+            after.projection.messages.is_empty(),
+            "{:?}",
+            after.projection.messages
+        );
+        assert!(
+            !after.projection.agents.contains_key("old"),
+            "checked_out unpinned"
+        );
+        assert!(
+            !after.projection.agents.contains_key("stale-one")
+                || after.projection.agents["stale-one"].state == "checked_out",
+            "stale should be abandoned then GC'd"
+        );
+        assert!(
+            !after.projection.agents.contains_key("stale-one"),
+            "abandoned stale GC'd when unreferenced"
+        );
+
+        std::env::remove_var("WORDKEEP_IZAKAYA_ORPHAN_SECS");
+        std::env::remove_var("WORDKEEP_IZAKAYA_NOW");
         std::env::remove_var("XDG_CACHE_HOME");
         let _ = std::fs::remove_dir_all(&cache);
         let _ = std::fs::remove_dir_all(&root);

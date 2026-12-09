@@ -224,6 +224,18 @@ pub fn update(root: &Path, args: &Value) -> Result<Value, String> {
     if args.get("mas_session").is_none() {
         body.as_object_mut().unwrap().remove("mas_session");
     }
+    // Drop null/blank notes so apply_update never materializes empty unread messages.
+    let drop_note = match body.get("note") {
+        None | Some(Value::Null) => true,
+        Some(n) => n
+            .get("body")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true),
+    };
+    if drop_note {
+        body.as_object_mut().unwrap().remove("note");
+    }
     if git.branch.is_empty() {
         body.as_object_mut().unwrap().remove("branch");
         body.as_object_mut().unwrap().remove("base_oid");
@@ -260,56 +272,78 @@ pub fn check_out(root: &Path, args: &Value) -> Result<Value, String> {
             "text": format!("izakaya_check_out - agent {agent_id} already checked out"),
         }));
     }
-    let lease = resolve_lease_id(args, &agent_id, agent)?;
-    expect_revision(args, agent)?;
-    let handoff = args.get("handoff").filter(|v| !v.is_null()).cloned();
-    let reason = if let Some(raw) = args.get("reason").and_then(Value::as_str) {
-        model::checkout_reason(raw)?
-    } else if handoff.is_some() {
-        "handed_off"
-    } else {
-        "completed"
-    };
-    if reason == "handed_off" && handoff.is_none() {
-        return Err(
-            "handed_off checkout requires a handoff capsule (summary and/or mas_session)".into(),
-        );
-    }
-    let handoff = handoff.map(|h| bound_handoff(&h, &format!("h{}", snap.projection.seq + 1)));
-    if let Some(h) = &handoff {
-        if h["summary"].as_str().unwrap_or("").is_empty()
-            && h["mas_session"].is_null()
-            && h["note_ref"].is_null()
-        {
-            return Err("handoff capsule needs summary, mas_session, or note_ref".into());
-        }
-    }
-    let mas_session = handoff
-        .as_ref()
-        .and_then(|h| h.get("mas_session"))
-        .and_then(Value::as_str);
-    let mas_note = mas_note(root, mas_session);
-    let mut body = json!({
-        "reason": reason,
-        "revision": agent.revision + 1,
-        "mas_note": mas_note,
-        "handoff": handoff,
-    });
-    if body["handoff"].is_null() {
-        body.as_object_mut().unwrap().remove("handoff");
-    }
-    store::commit(
-        root,
-        Prepared {
-            kind: "check_out".into(),
-            agent_id,
-            lease_id: lease,
-            idempotency_key: opt(args, "idempotency_key"),
-            body,
-            result_fn: render_check_out,
-        },
-    )
-}
+      let lease = resolve_lease_id(args, &agent_id, agent)?;
+      expect_revision(args, agent)?;
+      let raw_handoff = args.get("handoff").filter(|v| !v.is_null()).cloned();
+      let reason = if let Some(raw) = args.get("reason").and_then(Value::as_str) {
+          model::checkout_reason(raw)?
+      } else if raw_handoff.is_some() {
+          "handed_off"
+      } else {
+          "completed"
+      };
+      // Only handed_off creates an offered handoff. completed/abandoned may carry a
+      // summary (top-level or folded from a mistaken handoff capsule) without offering.
+      let mut summary = args
+          .get("summary")
+          .and_then(Value::as_str)
+          .map(|s| model::bound(s, model::MAX_SUMMARY))
+          .unwrap_or_default();
+      let handoff = if reason == "handed_off" {
+          let Some(h) = raw_handoff else {
+              return Err(
+                  "handed_off checkout requires a handoff capsule (summary and/or mas_session)"
+                      .into(),
+              );
+          };
+          let bound = bound_handoff(&h, &format!("h{}", snap.projection.seq + 1));
+          if bound["summary"].as_str().unwrap_or("").is_empty()
+              && bound["mas_session"].is_null()
+              && bound["note_ref"].is_null()
+          {
+              return Err("handoff capsule needs summary, mas_session, or note_ref".into());
+          }
+          Some(bound)
+      } else {
+          if summary.is_empty() {
+              if let Some(h) = &raw_handoff {
+                  summary = model::bound(
+                      h.get("summary").and_then(Value::as_str).unwrap_or(""),
+                      model::MAX_SUMMARY,
+                  );
+              }
+          }
+          None
+      };
+      let mas_session = handoff
+          .as_ref()
+          .and_then(|h| h.get("mas_session"))
+          .and_then(Value::as_str);
+      let mas_note = mas_note(root, mas_session);
+      let mut body = json!({
+          "reason": reason,
+          "revision": agent.revision + 1,
+          "mas_note": mas_note,
+          "handoff": handoff,
+      });
+      if !summary.is_empty() {
+          body["summary"] = json!(summary);
+      }
+      if body["handoff"].is_null() {
+          body.as_object_mut().unwrap().remove("handoff");
+      }
+      store::commit(
+          root,
+          Prepared {
+              kind: "check_out".into(),
+              agent_id,
+              lease_id: lease,
+              idempotency_key: opt(args, "idempotency_key"),
+              body,
+              result_fn: render_check_out,
+          },
+      )
+  }
 
 /// Offline Dream-RSI journal write (tests + future CLI). Not an MCP tool —
 /// agents never produced decision frontiers; see wordkeep-dead-tool-triage.md.
@@ -517,33 +551,33 @@ fn render_check_out(proj: &Projection, event: &Event) -> Value {
         "izakaya_check_out - agent {}\nstate: checked_out\nreason: {reason}\nclaims: released\n",
         event.agent_id
     );
+    if let Some(summary) = event.body.get("summary").and_then(Value::as_str) {
+        if !summary.is_empty() {
+            text.push_str(&format!("summary: {summary}\n"));
+        }
+    }
     if let Some(note) = event.body.get("mas_note").and_then(Value::as_str) {
         if !note.is_empty() {
             text.push_str(note);
             text.push('\n');
         }
     }
-    if let Some(h) = proj
+    // Match the handoff created by this checkout event, not a prior offer from the same agent.
+    let created = proj
         .handoffs
         .iter()
         .rev()
-        .find(|h| h.from == event.agent_id)
-    {
+        .find(|h| h.created_seq == event.seq && h.from == event.agent_id);
+    if let Some(h) = created {
         text.push_str(&format!("handoff_id: {} to {}\n", h.id, h.to));
     }
     text.push_str("Izakaya did not finalize any MAS session.\n");
-    let handoff_id = proj
-        .handoffs
-        .iter()
-        .rev()
-        .find(|h| h.from == event.agent_id)
-        .map(|h| h.id.clone());
     json!({
         "text": text,
         "agent_id": event.agent_id,
         "state": "checked_out",
         "reason": reason,
-        "handoff_id": handoff_id,
+        "handoff_id": created.map(|h| h.id.clone()),
     })
 }
 
@@ -1380,6 +1414,117 @@ mod tests {
         assert!(s3.get("unchanged").is_none(), "{s3}");
         assert_ne!(s3["etag"].as_str().unwrap(), etag2);
 
+        cleanup(&root);
+    }
+
+    #[test]
+    fn completed_checkout_with_handoff_payload_does_not_offer() {
+        let (_g, root) = isolated("no-offer");
+        check_in(
+            &root,
+            &json!({"agent_id": "alpha", "task": "done-work", "observe_git": false}),
+        )
+        .unwrap();
+        let out = check_out(
+            &root,
+            &json!({
+                "agent_id": "alpha",
+                "reason": "completed",
+                "handoff": {"summary": "session finished; no successor"},
+            }),
+        )
+        .unwrap();
+        assert_eq!(out["state"], "checked_out");
+        assert!(out.get("handoff_id").map(|v| v.is_null()).unwrap_or(true), "{out}");
+        let snap = store::read(&root).unwrap();
+        assert!(
+            snap.projection.handoffs.is_empty(),
+            "completed must not create offered handoffs: {:?}",
+            snap.projection.handoffs
+        );
+        assert!(
+            !snap.projection.agents.contains_key("alpha"),
+            "unreferenced completed checkout should GC"
+        );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn update_without_note_does_not_create_blank_message() {
+        let (_g, root) = isolated("no-blank-note");
+        check_in(
+            &root,
+            &json!({"agent_id": "alpha", "task": "notes", "observe_git": false}),
+        )
+        .unwrap();
+        update(
+            &root,
+            &json!({"agent_id": "alpha", "state": "live_code", "observe_git": false}),
+        )
+        .unwrap();
+        let snap = store::read(&root).unwrap();
+        assert!(
+            snap.projection.messages.is_empty(),
+            "null/absent note must not create unread messages: {:?}",
+            snap.projection.messages
+        );
+        update(
+            &root,
+            &json!({
+                "agent_id": "alpha",
+                "observe_git": false,
+                "note": {"to": "beta", "body": "real note"}
+            }),
+        )
+        .unwrap();
+        let after = store::read(&root).unwrap();
+        assert_eq!(after.projection.messages.len(), 1);
+        assert_eq!(after.projection.messages[0].body, "real note");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn render_check_out_matches_handoff_by_created_seq() {
+        let (_g, root) = isolated("seq-match");
+        check_in(
+            &root,
+            &json!({"agent_id": "alpha", "task": "first", "observe_git": false}),
+        )
+        .unwrap();
+        let first = check_out(
+            &root,
+            &json!({
+                "agent_id": "alpha",
+                "reason": "handed_off",
+                "handoff": {"to": "beta", "summary": "first offer"}
+            }),
+        )
+        .unwrap();
+        let hid1 = first["handoff_id"].as_str().unwrap().to_string();
+        check_in(
+            &root,
+            &json!({"agent_id": "alpha", "task": "second", "force": true, "observe_git": false}),
+        )
+        .unwrap();
+        let second = check_out(
+            &root,
+            &json!({
+                "agent_id": "alpha",
+                "reason": "handed_off",
+                "handoff": {"to": "gamma", "summary": "second offer"}
+            }),
+        )
+        .unwrap();
+        let hid2 = second["handoff_id"].as_str().unwrap().to_string();
+        assert_ne!(hid1, hid2);
+        assert!(
+            second["text"].as_str().unwrap().contains(&format!("handoff_id: {hid2}")),
+            "{second}"
+        );
+        assert!(
+            !second["text"].as_str().unwrap().contains(&format!("handoff_id: {hid1}")),
+            "must not report the prior offer id"
+        );
         cleanup(&root);
     }
 }

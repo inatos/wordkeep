@@ -738,6 +738,14 @@ pub fn izakaya_orphan_secs(root: &Path) -> u64 {
         .unwrap_or_else(|| izakaya_u64(root, "orphan_secs", 86_400))
 }
 
+/// Age after which accepted/orphaned handoffs are dropped from the board. Default 7 days.
+pub fn izakaya_handoff_retain_secs(root: &Path) -> u64 {
+    std::env::var("WORDKEEP_IZAKAYA_HANDOFF_RETAIN_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| izakaya_u64(root, "handoff_retain_secs", 604_800))
+}
+
 /// Repo-relative directory of declarative discovery profiles.
 pub fn izakaya_profiles_dir(root: &Path) -> String {
     load_config(root)
